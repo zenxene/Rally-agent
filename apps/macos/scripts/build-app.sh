@@ -5,8 +5,14 @@
 #   RALLY_SIDECAR_BUNDLE  directory containing node + server/ to embed
 #   RALLY_SIGN_IDENTITY   codesign identity; default ad-hoc ("-")
 set -euo pipefail
-cd "$(dirname "$0")/.."
+# Resolve the output dir before cd so a relative path means what the caller
+# meant (repo-root relative in CI), not apps/macos-relative.
 OUT="${1:-dist}"
+case "$OUT" in
+  /*) ;;
+  *) OUT="$PWD/$OUT" ;;
+esac
+cd "$(dirname "$0")/.."
 APP="$OUT/Rally.app"
 
 swift build -c release
