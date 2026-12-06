@@ -26,7 +26,7 @@
 		"dist:mac:arm64": "npm run build && node scripts/install-agent-browser.mjs && electron-builder --mac dmg --arm64",
 		"test:macos-compat": "node --test src/main/macos-compat.test.ts",
 		"icons": "node scripts/generate-icons.mjs",
-		"build:server": "npm run icons && npm run build:packages && node scripts/cloud/build-server.mjs",
+		"build:server": "npm run hydrate:model-data && npm run icons && npm run build:packages && node scripts/cloud/build-server.mjs",
 		"dist:android": "npm run build && node scripts/cloud/build-android.mjs"
 	},
 	"dependencies": {

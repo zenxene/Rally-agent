@@ -47,3 +47,5 @@ M0 (this): sidecar + shell skeleton, status window, menu bar, smoke mode.
 M1 read-only conversation UI, M2 usable loop, M3 settings/connectors,
 M4 terminal/browser, M5 switch-over. See the planning doc in the goal
 workspace.
+
+CI builds the sidecar bundle with `npm run build:server`, which hydrates model data first so a fresh checkout works.
