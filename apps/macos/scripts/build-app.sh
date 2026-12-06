@@ -38,11 +38,14 @@ fi
 IDENTITY="${RALLY_SIGN_IDENTITY:--}"
 # Sign nested Mach-O binaries first, then the bundle.
 if [ -d "$APP/Contents/Resources/sidecar" ]; then
-  find "$APP/Contents/Resources/sidecar" -type f | while read -r file; do
+  find "$APP/Contents/Resources/sidecar" -type f -print0 | while IFS= read -r -d '' file; do
     if file "$file" | grep -q "Mach-O"; then
       codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$file"
     fi
   done
 fi
-codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$APP"
+# --deep also seals nested code the file scan can miss (frameworks, helper
+# bundles inside node_modules), so `codesign --verify --deep --strict` passes.
+codesign --force --deep --options runtime --timestamp=none --sign "$IDENTITY" "$APP"
+codesign --verify --deep --strict "$APP"
 echo "Built $APP"
