@@ -1,0 +1,266 @@
+import Foundation
+import Security
+
+/// Owns the Node sidecar process: launch with a per-launch token, read the
+/// stdout handshake, keep the event stream flowing, restart on crash with
+/// backoff, and make sure nothing is left running when the app quits.
+@MainActor
+final class SidecarManager: ObservableObject {
+    enum Phase: Equatable {
+        case stopped
+        case starting
+        case running(port: Int, pid: Int32)
+        case restarting(attempt: Int)
+        case failed(String)
+    }
+
+    @Published private(set) var phase: Phase = .stopped
+    @Published private(set) var appInfo: JSONValue?
+    @Published private(set) var workspaceState: JSONValue?
+    @Published private(set) var identityState: JSONValue?
+    @Published private(set) var recentEvents: [String] = []
+    @Published private(set) var lastError: String?
+
+    private var process: Process?
+    private var stdinPipe: Pipe?
+    private var client: RallyClient?
+    private var eventTask: Task<Void, Never>?
+    private var restartTask: Task<Void, Never>?
+    private var restartAttempt = 0
+    private var shuttingDown = false
+    private var stdoutBuffer = Data()
+
+    var isRunning: Bool {
+        if case .running = phase { return true }
+        return false
+    }
+
+    func start() {
+        guard process == nil else { return }
+        shuttingDown = false
+        phase = restartAttempt == 0 ? .starting : .restarting(attempt: restartAttempt)
+        do {
+            try launch()
+        } catch {
+            lastError = error.localizedDescription
+            scheduleRestart()
+        }
+    }
+
+    func stop() {
+        shuttingDown = true
+        restartTask?.cancel()
+        eventTask?.cancel()
+        // Closing stdin is the sidecar's graceful-shutdown signal; SIGTERM is
+        // the backstop if it does not exit promptly.
+        try? stdinPipe?.fileHandleForWriting.close()
+        stdinPipe = nil
+        if let process, process.isRunning {
+            let pid = process.processIdentifier
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+                if kill(pid, 0) == 0 { kill(pid, SIGTERM) }
+            }
+        }
+        process = nil
+        client = nil
+        phase = .stopped
+    }
+
+    func refresh() async {
+        guard let client else { return }
+        do {
+            appInfo = try await client.rpc("app:info")
+            workspaceState = try await client.rpc("workspace:state")
+            identityState = try await client.rpc("identity:state")
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Launch
+
+    private struct LaunchTarget {
+        let node: URL
+        let entry: URL
+    }
+
+    private func resolveTarget() throws -> LaunchTarget {
+        let env = ProcessInfo.processInfo.environment
+        if let node = env["RALLY_SIDECAR_NODE"], let entry = env["RALLY_SIDECAR_ENTRY"] {
+            return LaunchTarget(node: URL(fileURLWithPath: node), entry: URL(fileURLWithPath: entry))
+        }
+        guard let resources = Bundle.main.resourceURL else {
+            throw NSError(domain: "RallyMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到应用资源目录"])
+        }
+        let node = resources.appendingPathComponent("sidecar/node")
+        let entry = resources.appendingPathComponent("sidecar/server/src/main/sidecar.ts")
+        guard FileManager.default.isExecutableFile(atPath: node.path),
+              FileManager.default.fileExists(atPath: entry.path)
+        else {
+            throw NSError(domain: "RallyMac", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "应用包内缺少 sidecar（node 或 server）。开发模式请设置 RALLY_SIDECAR_NODE 与 RALLY_SIDECAR_ENTRY。",
+            ])
+        }
+        return LaunchTarget(node: node, entry: entry)
+    }
+
+    private func launch() throws {
+        let target = try resolveTarget()
+        let token = try Self.randomToken()
+        let vaultKey = try VaultKey.loadOrCreate()
+
+        let process = Process()
+        process.executableURL = target.node
+        process.arguments = [target.entry.path]
+        var environment = ProcessInfo.processInfo.environment
+        environment["RALLY_DESKTOP"] = "swift"
+        if let resources = Bundle.main.resourceURL {
+            let sidecar = resources.appendingPathComponent("sidecar")
+            if FileManager.default.fileExists(atPath: sidecar.path) {
+                environment["RALLY_BUILTIN_SKILLS_DIR"] = sidecar.appendingPathComponent("skills").path
+                environment["RALLY_EXTERNAL_AGENTS_DIR"] = sidecar.appendingPathComponent("server/external-agents").path
+            }
+        }
+        process.environment = environment
+
+        let stdin = Pipe()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = stderr
+
+        stdoutBuffer = Data()
+        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            Task { @MainActor in self?.consumeStdout(data, token: token) }
+        }
+        stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor in self?.note("sidecar: \(text.trimmingCharacters(in: .whitespacesAndNewlines))") }
+        }
+        process.terminationHandler = { [weak self] finished in
+            Task { @MainActor in self?.handleTermination(status: finished.terminationStatus) }
+        }
+
+        try process.run()
+        self.process = process
+        self.stdinPipe = stdin
+
+        let config: JSONValue = .object([
+            "token": .string(token),
+            "vaultKey": .string(vaultKey.base64URLEncoded),
+        ])
+        var line = try JSONEncoder().encode(config)
+        line.append(UInt8(ascii: "\n"))
+        try stdin.fileHandleForWriting.write(contentsOf: line)
+    }
+
+    private func consumeStdout(_ data: Data, token: String) {
+        stdoutBuffer.append(data)
+        while let newline = stdoutBuffer.firstIndex(of: UInt8(ascii: "\n")) {
+            let lineData = stdoutBuffer.subdata(in: stdoutBuffer.startIndex..<newline)
+            stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...newline)
+            guard let line = String(data: lineData, encoding: .utf8), !line.isEmpty else { continue }
+            if let handshake = try? JSONDecoder().decode(JSONValue.self, from: lineData),
+               case .number(let port)? = handshake["port"],
+               case .number(let pid)? = handshake["pid"] {
+                phase = .running(port: Int(port), pid: Int32(pid))
+                restartAttempt = 0
+                client = RallyClient(
+                    baseURL: URL(string: "http://127.0.0.1:\(Int(port))")!,
+                    token: token
+                )
+                note("sidecar 已就绪，端口 \(Int(port))，pid \(Int(pid))")
+                startEventLoop()
+                Task { await refresh() }
+            } else {
+                note(line)
+            }
+        }
+    }
+
+    private func handleTermination(status: Int32) {
+        process = nil
+        stdinPipe = nil
+        client = nil
+        eventTask?.cancel()
+        guard !shuttingDown else {
+            phase = .stopped
+            return
+        }
+        note("sidecar 已退出（status \(status)），准备重启")
+        scheduleRestart()
+    }
+
+    private func scheduleRestart() {
+        restartAttempt += 1
+        guard restartAttempt <= 5 else {
+            phase = .failed(lastError ?? "sidecar 多次启动失败")
+            return
+        }
+        phase = .restarting(attempt: restartAttempt)
+        let delay = min(pow(2.0, Double(restartAttempt)), 30.0)
+        restartTask?.cancel()
+        restartTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.start()
+        }
+    }
+
+    // MARK: - Events
+
+    private func startEventLoop() {
+        eventTask?.cancel()
+        guard let client else { return }
+        eventTask = Task { [weak self] in
+            var epoch = ""
+            var seq = 0
+            while !Task.isCancelled {
+                do {
+                    let batch = try await client.events(epoch: epoch, seq: seq)
+                    epoch = batch.epoch
+                    seq = batch.seq
+                    for event in batch.events {
+                        self?.apply(event)
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    self?.note("事件流中断：\(error.localizedDescription)")
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            }
+        }
+    }
+
+    private func apply(_ event: RallyEvent) {
+        note("#\(event.seq) \(event.channel)")
+        switch event.channel {
+        case "workspace:event":
+            workspaceState = event.data
+        case "identity:changed":
+            identityState = event.data
+        default:
+            break
+        }
+    }
+
+    private func note(_ line: String) {
+        recentEvents.append(line)
+        if recentEvents.count > 100 {
+            recentEvents.removeFirst(recentEvents.count - 100)
+        }
+    }
+
+    private static func randomToken() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw NSError(domain: "RallyMac", code: 3, userInfo: [NSLocalizedDescriptionKey: "生成会话令牌失败"])
+        }
+        return Data(bytes).base64URLEncoded
+    }
+}
