@@ -1,0 +1,128 @@
+name: macOS DMG
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/macos-dmg.yml"
+      - "electron-builder.yml"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/generate-icons.mjs"
+      - "build/entitlements.mac.plist"
+      - "build/entitlements.mac.inherit.plist"
+      - "src/**"
+      - "packages/**"
+      - "docs/icon.png"
+      - "scripts/install-agent-browser.mjs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-dmg-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dmg:
+    name: DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Build each architecture on matching hardware so the packaged
+          # app and its node-pty prebuild are exercised natively.
+          - arch: arm64
+            runner: macos-15
+            macho: arm64
+          - arch: x64
+            runner: macos-15-intel
+            macho: x86_64
+    env:
+      CSC_LINK: ${{ secrets.CSC_LINK }}
+      CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.11.1
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          npm ci --ignore-scripts
+          node node_modules/electron/install.js
+          npm run hydrate:model-data
+
+      - name: Build application
+        run: npm run build
+
+      # Full `npm run typecheck` also checks packages/*/test against the
+      # freshly hydrated model catalog and currently fails on model-name
+      # drift unrelated to packaging; check the app code that ships instead.
+      - name: Typecheck app and run macOS compatibility tests
+        run: |
+          npx tsc --noEmit -p tsconfig.node.json
+          npx tsc --noEmit -p tsconfig.web.json
+          npm run test:macos-compat
+
+      - name: Package DMG
+        shell: bash
+        run: |
+          # Same bundled Chromium shell the Windows dist installs.
+          node scripts/install-agent-browser.mjs
+          if [ -n "$CSC_LINK" ]; then
+            echo "Developer ID signing credentials present; hardened runtime + notarization apply when Apple credentials are also set."
+            npx electron-builder --mac dmg --${{ matrix.arch }}
+          else
+            echo "No Developer ID certificate secret; producing an ad-hoc signed test DMG (Gatekeeper will still warn on download)."
+            CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dmg --${{ matrix.arch }} \
+              -c.mac.identity=- \
+              -c.mac.hardenedRuntime=false
+          fi
+
+      - name: Verify DMG contents and architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg=$(find release -maxdepth 1 -name "*-${{ matrix.arch }}.dmg" -print -quit)
+          test -n "$dmg"
+          echo "DMG: $dmg"
+          hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach "$dmg" -mountpoint "$mount" -nobrowse -readonly
+          trap 'hdiutil detach "$mount" -quiet || true' EXIT
+          app="$mount/Rally.app"
+          test -d "$app"
+          test -L "$mount/Applications"
+          test -d "$app/Contents/Resources/external-agents"
+          test -d "$app/Contents/Resources/browser"
+          test -f "$app/Contents/Resources/skills/SKILL.md"
+          echo "App executable architectures:"
+          lipo -archs "$app/Contents/MacOS/Rally"
+          lipo -archs "$app/Contents/MacOS/Rally" | grep -qw "${{ matrix.macho }}"
+          helper=$(find "$app/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds" -path "*darwin-${{ matrix.arch }}/spawn-helper" -print -quit)
+          test -n "$helper"
+          echo "node-pty spawn-helper architectures:"
+          lipo -archs "$helper"
+          lipo -archs "$helper" | grep -qw "${{ matrix.macho }}"
+          mkdir -p "$RUNNER_TEMP/rally-home"
+          HOME="$RUNNER_TEMP/rally-home" RALLY_SMOKE=1 \
+            perl -e 'alarm shift; exec @ARGV' 90 "$app/Contents/MacOS/Rally" | tee "$RUNNER_TEMP/rally-smoke.log"
+          grep -q '"ok": true' "$RUNNER_TEMP/rally-smoke.log"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rally-macos-${{ matrix.arch }}-dmg
+          path: release/*-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          retention-days: 14
