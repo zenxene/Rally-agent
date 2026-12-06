@@ -21,6 +21,10 @@
 		"typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
 		"hydrate:model-data": "npm --prefix packages/ai run hydrate-model-data",
 		"dist": "npm run build && node scripts/install-agent-browser.mjs && electron-builder --win",
+		"dist:mac": "npm run build && node scripts/install-agent-browser.mjs && electron-builder --mac dmg --x64 --arm64",
+		"dist:mac:x64": "npm run build && node scripts/install-agent-browser.mjs && electron-builder --mac dmg --x64",
+		"dist:mac:arm64": "npm run build && node scripts/install-agent-browser.mjs && electron-builder --mac dmg --arm64",
+		"test:macos-compat": "node --test src/main/macos-compat.test.ts",
 		"icons": "node scripts/generate-icons.mjs",
 		"build:server": "npm run icons && npm run build:packages && node scripts/cloud/build-server.mjs",
 		"dist:android": "npm run build && node scripts/cloud/build-android.mjs"

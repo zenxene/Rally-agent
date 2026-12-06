@@ -30,6 +30,9 @@ Rally 是一个开源的 24/7 AI个人助手。陪你聊聊想法，也能打开
 | Windows | 安装 `*-setup.exe`，在本机运行，或连接自己的服务器。 |
 | Android 8+ | 安装对应手机架构的 APK，连接自己的服务器。 |
 | Linux 服务器 | 按 [部署指南](deploy/linux/README.md) 安装，让电脑和手机共享同一个 Rally。 |
+| macOS | Intel（x64）与 Apple Silicon（arm64）DMG 由 GitHub Actions 的 `macOS DMG` workflow 构建，产物在 workflow artifact 中；本地构建见下。 |
+
+macOS 本地构建 DMG（需要在 macOS 上运行）：`npm run dist:mac:arm64`（Apple Silicon）或 `npm run dist:mac:x64`（Intel），产物输出到 `release/`。没有 Developer ID 证书时 CI 产物为 ad-hoc 签名测试包，下载后 Gatekeeper 仍会警告；正式分发需在仓库 Secrets 配置 `CSC_LINK`、`CSC_KEY_PASSWORD` 与 Apple 公证凭据。
 
 第一次见面，跟着引导选择运行方式、配置自己的模型服务，再给它起个名字。云端连接需要在服务器控制台为每台设备生成接入密钥。
 

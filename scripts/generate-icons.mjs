@@ -14,10 +14,10 @@ await mkdir(build, { recursive: true });
 await mkdir(assets, { recursive: true });
 const sizes = [16, 32, 48, 256];
 await writeFile(new URL("icon.ico", build), imagesToIco(sizes.map(size => resize(source, size, size))));
-await writePng(new URL("icon.png", build), resize(source, 512, 512));
+await writePng(new URL("icon.png", build), resize(source, 1024, 1024));
 await writePng(new URL("rally-mark.png", assets), resize(source, 320, 320));
 await writePng(new URL("rally-favicon.png", assets), resize(source, 64, 64));
-console.log("Generated transparent Rally icons from docs/icon.png: Windows ICO, 512px app icon, 320px mark, 64px favicon");
+console.log("Generated transparent Rally icons from docs/icon.png: Windows ICO, 1024px app icon (converted to .icns on macOS), 320px mark, 64px favicon");
 
 function writePng(path, image) {
   return new Promise((resolve, reject) => {

@@ -1,6 +1,7 @@
 appId: dev.rally.app
 productName: Rally
-# Windows x64 node-pty ships prebuilt binaries; do not run dependency lifecycle scripts.
+# node-pty ships prebuilt binaries for win32/darwin x64+arm64; do not run
+# dependency lifecycle scripts or rebuild native modules per target.
 npmRebuild: false
 directories:
   output: release
@@ -44,4 +45,22 @@ nsis:
   perMachine: false
   allowToChangeInstallationDirectory: true
   artifactName: ${productName}-${version}-setup.${ext}
+mac:
+  # build/icon.png (generated from docs/icon.png) is converted to .icns.
+  icon: build/icon.png
+  category: public.app-category.developer-tools
+  darkModeSupport: true
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  # Notarizes only when a signing identity and Apple credentials are present
+  # (CSC_LINK/CSC_KEY_PASSWORD + APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/
+  # APPLE_TEAM_ID, or the APPLE_API_KEY trio); otherwise it is skipped.
+  notarize: true
+  target:
+    - target: dmg
+      arch: [x64, arm64]
+dmg:
+  artifactName: ${productName}-${version}-${arch}.${ext}
 publish: null

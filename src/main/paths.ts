@@ -2,7 +2,7 @@
 
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import type { RallyPaths } from "../shared/ipc.ts";
 
 /** Resolve all Rally paths under the given home directory. */
@@ -27,6 +27,20 @@ export function resolveRallyPaths(home = homedir()): RallyPaths {
 		memoryDir: join(rallyHome, "memory"),
 		workspaceDir: join(home, "rally"),
 	};
+}
+
+/**
+ * Finder-launched macOS apps inherit launchd's minimal PATH, without Homebrew
+ * or user-local tools. Add the standard locations (both Homebrew prefixes, so
+ * Intel and Apple Silicon behave the same) without disturbing existing order.
+ */
+export function augmentedPath(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home = homedir()): string {
+	const current = env.PATH ?? "";
+	if (platform !== "darwin") return current;
+	const entries = current.split(delimiter).filter(Boolean);
+	const additions = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin", join(home, ".local", "bin")]
+		.filter(path => !entries.includes(path));
+	return [...additions, ...entries].join(delimiter);
 }
 
 /** Create the directories Rally writes into. The default workspace is created lazily by tasks. */

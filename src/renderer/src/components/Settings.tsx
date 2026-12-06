@@ -117,10 +117,10 @@ function DesktopSection() {
  };
  return <>
  <Group title="启动">
-  <Row title="开机自启" desc="登录 Windows 后自动打开 Rally，沿用上次选择的运行模式。">
+  <Row title="开机自启" desc="登录系统后自动打开 Rally，沿用上次选择的运行模式。">
    <Toggle label="开机自启" checked={state?.openAtLogin ?? false} disabled={!state?.loginItemAvailable || saving} onChange={value => void updateStartup(value)} />
   </Row>
-  {state && !state.loginItemAvailable && <p className="px-5 py-3 text-xs text-muted">此功能在 Windows 安装版中可用。</p>}
+  {state && !state.loginItemAvailable && <p className="px-5 py-3 text-xs text-muted">此功能在安装版中可用。</p>}
  </Group>
  <Group title="关闭窗口时">
   <div className="space-y-3 p-5" role="radiogroup" aria-label="关闭窗口时">
@@ -210,7 +210,7 @@ function AboutSection() {
         <div className="relative flex h-[120px] w-full items-center justify-center"><OrbitRing size={300} /><RallyLogo size={88} glow className="relative rounded-[24px]" /></div>
         <div className="font-display relative mt-2 text-[30px] font-semibold">Rally</div>
         <div className="relative mt-1 text-[13px] text-md-on-primary-container/80">{window.runtime.mode === "cloud" ? "云端个人助手" : "桌面个人助手"}{info ? ` · 版本 ${info.version}` : ""}</div>
-        {info && <div className="relative mt-3 font-mono text-[11px] text-md-on-primary-container/60">{window.runtime.engine ?? (info.versions.electron ? `Electron ${info.versions.electron}` : "云端运行时")} · 基于 Pi 构建 · {info.platform}</div>}
+        {info && <div className="relative mt-3 font-mono text-[11px] text-md-on-primary-container/60">{window.runtime.engine ?? (info.versions.electron ? `Electron ${info.versions.electron}` : "云端运行时")} · 基于 Pi 构建 · {info.platform}-{info.arch}</div>}
       </div>
       {error && <p role="alert" className="mb-3 text-xs text-danger">{error}</p>}
       <Group>

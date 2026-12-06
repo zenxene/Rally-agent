@@ -5,9 +5,9 @@ import { registerClientBrowser } from "./browser.ts";
 import { connectionHost } from "./connection-host.ts";
 import { desktopHost } from "./desktop-host.ts";
 import { dirname, join } from "node:path";
-import { app, BrowserWindow, dialog, nativeTheme, safeStorage, screen, shell } from "electron";
+import { app, BrowserWindow, dialog, Menu, nativeTheme, safeStorage, screen, shell } from "electron";
 import { broadcastChat, broadcastTask, broadcastWorkspace, broadcastServices, forwardWindowState, registerIpc } from "./ipc.ts";
-import { ensureRallyDirs, resolveRallyPaths } from "./paths.ts";
+import { augmentedPath, ensureRallyDirs, resolveRallyPaths } from "./paths.ts";
 import { runSmoke } from "./smoke.ts";
 import { Supervisor } from "./supervisor/index.ts";
 import { StateDirectoryLock } from "./supervisor/state-lock.ts";
@@ -26,6 +26,7 @@ process.env.RALLY_EXTERNAL_AGENTS_DIR = app.isPackaged
 	? join(process.resourcesPath, "external-agents")
 	: join(app.getAppPath(), "build", "external-agents");
 if (app.isPackaged) process.env.RALLY_BROWSER_PATH = join(process.resourcesPath, "browser");
+if (process.platform === "darwin") process.env.PATH = augmentedPath();
 
 if (process.env.RALLY_SMOKE === "1") {
 	void runSmokeAndExit();
@@ -64,6 +65,9 @@ async function startApplication(): Promise<void> {
 		report: error => console.error("Rally shutdown failed", error),
 	});
 	app.on("before-quit", event => { event.preventDefault(); void shutdown.run(); });
+	// Standard macOS menu roles keep Cmd+C/V/Q and window shortcuts working
+	// alongside the renderer's own title bar.
+	if (process.platform === "darwin") Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: "appMenu" }, { role: "editMenu" }, { role: "windowMenu" }]));
 	try {
 		if (connection.mode !== "local") {
 			stopIpc = registerClientBrowser();
@@ -115,6 +119,7 @@ async function runSmokeAndExit(): Promise<void> {
 
 function createMainWindow(partition?: string): BrowserWindow {
 	const dark = nativeTheme.shouldUseDarkColors;
+	const mac = process.platform === "darwin";
 	// Frameless: the renderer draws the prototype's title bar and window controls (IPC in ipc.ts).
 	const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
 	const defaultWidth = Math.min(1360, Math.floor(workArea.width * 0.9));
@@ -122,6 +127,7 @@ function createMainWindow(partition?: string): BrowserWindow {
 	const savedSize = process.platform === "win32" ? readWindowSize() : null;
 	const width = Math.min(savedSize?.width ?? defaultWidth, workArea.width);
 	const height = Math.min(savedSize?.height ?? defaultHeight, workArea.height);
+	// macOS keeps the native traffic lights inset into that title bar instead.
 	const win = new BrowserWindow({
 		width, height,
 		x: workArea.x + Math.floor((workArea.width - width) / 2),
@@ -129,7 +135,8 @@ function createMainWindow(partition?: string): BrowserWindow {
 		minWidth: Math.min(960, width),
 		minHeight: Math.min(600, height),
 		show: false,
-		frame: false,
+		frame: mac,
+		...(mac ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 14, y: 13 } } : {}),
 		title: "Rally",
 		icon: applicationIcon(),
 		backgroundColor: dark ? "#1c1c1e" : "#f3f3f3",

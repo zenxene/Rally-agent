@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { app, Menu, Tray, type BrowserWindow } from "electron";
+import { app, Menu, nativeImage, Tray, type BrowserWindow } from "electron";
 
 /** Must match electron-builder.yml so installed shortcuts group with the window. */
 export const APP_ID = "dev.rally.app";
@@ -34,7 +34,11 @@ export function showMainWindow(window: BrowserWindow): void {
 }
 
 export function createApplicationTray(window: BrowserWindow, mode = "local"): () => void {
- const tray = new Tray(applicationIcon());
+ // The macOS menu bar needs an 18pt image, not the full-size app icon.
+ const icon = process.platform === "darwin"
+  ? nativeImage.createFromPath(applicationIcon()).resize({ width: 18, height: 18 })
+  : applicationIcon();
+ const tray = new Tray(icon);
  let disposed = false;
  const show = () => {
   if (disposed || window.isDestroyed()) return;

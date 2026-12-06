@@ -57,9 +57,12 @@ export function TitleBar({
 }) {
   const [open, setOpen] = useState<string | null>(null);
   const ref = useClickOutside<HTMLDivElement>(!!open, () => setOpen(null));
+  // macOS shows native traffic lights inset at the left; Windows uses the
+  // custom controls at the right.
+  const isMac = /Mac/.test(navigator.platform);
 
   return (
-    <div className="drag relative flex h-9 shrink-0 items-center bg-app pl-2.5" onDoubleClick={onDoubleClick}>
+    <div className={cn("drag relative flex h-9 shrink-0 items-center bg-app", isMac ? "pl-[84px]" : "pl-2.5")} onDoubleClick={onDoubleClick}>
       <ActionButton
         onClick={onSearch}
         onDoubleClick={(e) => e.stopPropagation()}
@@ -117,9 +120,11 @@ export function TitleBar({
       </div>
 
       <div className="flex-1" />
-      <div onDoubleClick={(e) => e.stopPropagation()} className="no-drag h-full">
-        <WindowControls maximized={maximized} onMin={onMin} onMax={onMax} onClose={onClose} />
-      </div>
+      {!isMac && (
+        <div onDoubleClick={(e) => e.stopPropagation()} className="no-drag h-full">
+          <WindowControls maximized={maximized} onMin={onMin} onMax={onMax} onClose={onClose} />
+        </div>
+      )}
     </div>
   );
 }
