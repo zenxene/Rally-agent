@@ -13,9 +13,11 @@ export function shellCommand(shell: "bash" | "powershell", command: string, task
 	if (/^\s*(?:sleep\b|start-sleep\b|timeout(?:\.exe)?\s+\/t\b)/i.test(command)) throw new Error("NO_POLLING: 不使用 sleep/Start-Sleep/timeout /t 轮询；作业结束会自动通知");
 	const config = shell === "powershell" ? getPowerShellConfig() : getShellConfig();
 	const text = shell === "powershell" ? `try { [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding } catch {}\n${command}` : command;
+	// macOS has no C.UTF-8 locale; en_US.UTF-8 is its UTF-8 equivalent.
+	const locale = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
 	return { executable: config.shell, args: config.commandTransport === "stdin" ? [...config.args] : [...config.args, text],
 		...(config.commandTransport === "stdin" ? { stdin: `${text}\n` } : {}), cwd: task.cwd,
-		env: { ...getShellEnv(), RALLY_TASK_ID: task.id, RALLY_OUTPUT_DIR: task.outputDir, PYTHONIOENCODING: "utf-8", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" } };
+		env: { ...getShellEnv(), RALLY_TASK_ID: task.id, RALLY_OUTPUT_DIR: task.outputDir, PYTHONIOENCODING: "utf-8", LANG: locale, LC_ALL: locale } };
 }
 
 export function createJobTools(jobs: JobManager, task: Task, run: TaskRun): ToolDefinition[] {

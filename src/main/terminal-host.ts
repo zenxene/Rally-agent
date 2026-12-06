@@ -18,9 +18,10 @@ process.on("message", (message: TerminalCommand) => {
 				if (pty) throw new Error("TERMINAL_ALREADY_STARTED");
 				// Tabby's session integration gates the bundled DLL on Windows 10 2004+
 				// and falls back to system ConPTY if the DLL cannot load (MIT; notices included).
-				const options = { name: "xterm-256color", ...message.size, cwd: message.cwd, env: message.env, useConpty: true, useConptyDll: process.platform === "win32" && Number(release().split(".")[2]) >= 19041 };
+				const windows = process.platform === "win32";
+				const options = { name: "xterm-256color", ...message.size, cwd: message.cwd, env: message.env, ...(windows ? { useConpty: true, useConptyDll: Number(release().split(".")[2]) >= 19041 } : {}) };
 				try { pty = spawn(message.shell, message.args, options); }
-				catch (error) { if (!options.useConptyDll) throw error; pty = spawn(message.shell, message.args, { ...options, useConptyDll: false }); }
+				catch (error) { if (!windows || !options.useConptyDll) throw error; pty = spawn(message.shell, message.args, { ...options, useConptyDll: false }); }
 				pty.onData(data => {
 					// Watermarks and xterm write acknowledgements follow xterm.js's MIT flow-control guide.
 					for (let offset = 0; offset < data.length; offset += 16384) { const chunk = data.slice(offset, offset + 16384); lengths.set(++seq, chunk.length); pending += chunk.length; send({ type: "data", seq, data: chunk }); }

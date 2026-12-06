@@ -2,7 +2,7 @@ import type { BrowserWindow } from "electron";
 import { realpathSync, statSync } from "node:fs";
 import { IpcEvent } from "../shared/ipc.ts";
 import { terminalSize, type TerminalState, type TerminalSize, type TerminalEvent } from "../shared/terminal.ts";
-import { TerminalSession } from "./terminal-session.ts";
+import { defaultTerminalShellLabel, TerminalSession } from "./terminal-session.ts";
 
 interface Entry { owner: BrowserWindow; state: TerminalState; session?: TerminalSession; starting?: Promise<TerminalState>; closing?: Promise<void> }
 interface Owner { window: BrowserWindow; entries: Map<string, Entry>; unbind(): void }
@@ -26,7 +26,7 @@ export class TerminalManager {
 		if (group.entries.size >= 16) throw new Error("TERMINAL_LIMIT: 最多打开 16 个终端");
 		if (taskId !== undefined && (typeof taskId !== "string" || !/^T-\d+$/.test(taskId))) throw new Error("TERMINAL_TASK_INVALID");
 		const cwd = realpathSync(this.cwd(taskId)); if (!statSync(cwd).isDirectory()) throw new Error("TERMINAL_CWD_INVALID");
-		const entry: Entry = { owner, state: { id, cwd, shell: "PowerShell", status: "starting" } };
+		const entry: Entry = { owner, state: { id, cwd, shell: defaultTerminalShellLabel(), status: "starting" } };
 		group.entries.set(id, entry);
 		entry.starting = Promise.resolve().then(async () => {
 			if (entry.closing) throw new Error("TERMINAL_CLOSED");

@@ -39,6 +39,16 @@ export async function processIdentity(pid: number): Promise<ProcessIdentity | un
 			return { pid, created: `linux:${boot.trim()}:${fields[19]}` };
 		} catch (error) { if (error && typeof error === "object" && "code" in error && (error.code === "ENOENT" || error.code === "ESRCH")) return; throw error; }
 	}
+	if (process.platform === "darwin") {
+		const [ps, boot] = await Promise.all([
+			execFileText("/bin/ps", ["-ww", "-p", String(pid), "-o", "stat=,pgid=,lstart=,comm="]),
+			execFileText("/usr/sbin/sysctl", ["-n", "kern.boottime"]),
+		]);
+		if (!ps.trim()) return;
+		const created = parseDarwinProcessIdentity(ps, boot);
+		if (!created) throw new Error("PROCESS_IDENTITY_INVALID: 无法读取进程创建时间");
+		return created === "zombie" ? undefined : { pid, created };
+	}
 	throw new Error("PROCESS_PLATFORM_UNSUPPORTED: 此系统尚不支持精确进程身份核验");
 }
 
@@ -79,11 +89,29 @@ export async function stopProcessTree(identity: ProcessIdentity, graceMs = 5000)
 	if (!current) return "missing";
 	if (current.created !== identity.created) return "identity_mismatch";
 	// Managed hosts are session/group leaders; commands remain in that group.
-	const signal = (value: NodeJS.Signals) => { try { process.kill(-identity.pid, value); } catch (error) {
-		if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ESRCH") throw error;
-	} };
+	// macOS identity records the verified group explicitly because the owner
+	// process (for shutdown recovery) is not itself a group leader.
+	const group = process.platform === "darwin" ? darwinProcessGroup(identity.created) : identity.pid;
+	if (!group) return "identity_mismatch";
+	const signal = async (value: NodeJS.Signals) => {
+		// Only a verified group leader may be signalled by group. The app
+		// process itself can share a group with its launching shell, so its
+		// tree is enumerated by parent PID instead.
+		if (process.platform === "darwin" && group !== identity.pid) {
+			const tree = parseProcessTree(await execFileText("/bin/ps", ["-axo", "pid=,ppid="]), identity.pid);
+			for (const pid of [...tree.reverse(), identity.pid]) {
+				try { process.kill(pid, value); } catch (error) {
+					if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ESRCH") throw error;
+				}
+			}
+			return;
+		}
+		try { process.kill(-group, value); } catch (error) {
+			if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ESRCH") throw error;
+		}
+	};
 	if (graceMs) {
-		signal("SIGTERM");
+		await signal("SIGTERM");
 		const end = Date.now() + graceMs;
 		while (Date.now() < end) {
 			if (!(await processIdentity(identity.pid))) break;
@@ -91,9 +119,71 @@ export async function stopProcessTree(identity: ProcessIdentity, graceMs = 5000)
 		}
 	}
 	// The host ignores SIGTERM so descendants cannot escape escalation by outliving it.
-	signal("SIGKILL");
+	await signal("SIGKILL");
 	for (let i = 0; i < 100; i++) { if (!(await processIdentity(identity.pid))) return "killed"; await delay(50); }
 	throw new Error("PROCESS_STOP_FAILED: 进程仍在运行");
+}
+
+/**
+ * macOS has no /proc start-tick file. Identity therefore combines boot time,
+ * process group, `ps` start time (one-second resolution) and command name.
+ * That is weaker than the Windows/Linux identities, but PID reuse would also
+ * need the same group, start second and command to pass verification.
+ */
+export function parseDarwinProcessIdentity(psOutput: string, bootOutput: string): string | "zombie" | undefined {
+	const match = /^\s*(\S+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$/.exec(psOutput.trim());
+	const boot = /sec\s*=\s*(\d+),\s*usec\s*=\s*(\d+)/.exec(bootOutput);
+	if (!match || !boot) return;
+	if (match[1].startsWith("Z")) return "zombie";
+	const started = match[3].replace(/\s+/g, " ");
+	return `darwin:${boot[1]}.${boot[2]}:${match[2]}:${started}:${match[4]}`;
+}
+
+export function darwinProcessGroup(created: string): number | undefined {
+	const match = /^darwin:[^:]+:(\d+):/.exec(created);
+	const group = match ? Number(match[1]) : Number.NaN;
+	return Number.isSafeInteger(group) && group > 0 ? group : undefined;
+}
+
+/** Descendants of rootPid in breadth-first order, from `ps -axo pid=,ppid=`. */
+export function parseProcessTree(psOutput: string, rootPid: number): number[] {
+	const children = new Map<number, number[]>();
+	for (const line of psOutput.split("\n")) {
+		const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		const parent = Number(match[2]);
+		const siblings = children.get(parent) ?? [];
+		siblings.push(pid);
+		children.set(parent, siblings);
+	}
+	const descendants: number[] = [];
+	const queue = [...(children.get(rootPid) ?? [])];
+	const seen = new Set(queue);
+	while (queue.length) {
+		const pid = queue.shift()!;
+		descendants.push(pid);
+		for (const child of children.get(pid) ?? []) {
+			if (seen.has(child)) continue;
+			seen.add(child);
+			queue.push(child);
+		}
+	}
+	return descendants;
+}
+
+function execFileText(executable: string, args: string[]): Promise<string> {
+	// Pin the C locale so `ps` month names stay parseable under any UI language.
+	return new Promise((resolve, reject) => execFile(executable, args, { timeout: 15000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, LC_ALL: "C", LANG: "C" } }, (error, stdout) => {
+		// `ps -p <pid>` exits non-zero with empty stdout when the process is gone.
+		if (error && !stdout) {
+			const code = typeof error === "object" && "code" in error ? error.code : undefined;
+			if (executable === "/bin/ps" && code === 1) resolve("");
+			else reject(error);
+			return;
+		}
+		resolve(stdout);
+	}));
 }
 
 function assertPid(pid: number): void {

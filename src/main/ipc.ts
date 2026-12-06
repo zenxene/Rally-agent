@@ -137,6 +137,7 @@ export function registerIpc(paths: RallyPaths, supervisor: Supervisor, notificat
 				name: app.getName(),
 				version: app.getVersion(),
 				platform: process.platform,
+				arch: process.arch,
 				versions: {
 					electron: process.versions.electron,
 					chrome: process.versions.chrome,

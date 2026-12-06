@@ -4,7 +4,9 @@ node_modules/
 dist/
 dist-electron/
 out/
-build/
+build/*
+!build/entitlements.mac.plist
+!build/entitlements.mac.inherit.plist
 release/
 coverage/
 .vite/

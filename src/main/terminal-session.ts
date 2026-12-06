@@ -6,13 +6,33 @@ import type { TerminalSize } from "../shared/terminal.ts";
 import type { TerminalCommand, TerminalMessage } from "./terminal-protocol.ts";
 import { processIdentity, stopProcessTree, type ProcessIdentity } from "./supervisor/process-identity.ts";
 
-export function terminalShell(env = process.env): string {
-	if (process.platform !== "win32") throw new Error("TERMINAL_PLATFORM_UNSUPPORTED: 当前终端仅支持 Windows");
-	const paths = (env.PATH || env.Path || "").split(delimiter).filter(Boolean).map(path => join(path.replace(/^"|"$/g, ""), "pwsh.exe"));
-	paths.unshift(join(env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe"));
-	paths.push(join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
-	const shell = paths.find(path => { try { return statSync(path).isFile(); } catch { return false; } });
-	if (!shell) throw new Error("TERMINAL_SHELL_MISSING: 未找到 PowerShell 7 或 Windows PowerShell"); return shell;
+export function terminalShell(env = process.env, platform: NodeJS.Platform = process.platform): string {
+	if (platform === "win32") {
+		const paths = (env.PATH || env.Path || "").split(delimiter).filter(Boolean).map(path => join(path.replace(/^"|"$/g, ""), "pwsh.exe"));
+		paths.unshift(join(env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe"));
+		paths.push(join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
+		const shell = paths.find(path => { try { return statSync(path).isFile(); } catch { return false; } });
+		if (!shell) throw new Error("TERMINAL_SHELL_MISSING: 未找到 PowerShell 7 或 Windows PowerShell"); return shell;
+	}
+	if (platform === "darwin" || platform === "linux") {
+		const candidates = [env.SHELL, "/bin/zsh", "/bin/bash", "/bin/sh"].filter((path): path is string => !!path && path.startsWith("/"));
+		const shell = candidates.find(path => { try { return statSync(path).isFile(); } catch { return false; } });
+		if (!shell) throw new Error("TERMINAL_SHELL_MISSING: 未找到可用的登录 Shell"); return shell;
+	}
+	throw new Error("TERMINAL_PLATFORM_UNSUPPORTED: 当前终端不支持此系统");
+}
+
+export function terminalShellArgs(platform: NodeJS.Platform = process.platform): string[] {
+	return platform === "win32" ? ["-NoLogo"] : ["-l"];
+}
+
+export function terminalShellLabel(shell: string): string {
+	const name = basename(shell.replaceAll("\\", "/"));
+	return name.toLowerCase() === "pwsh.exe" ? "PowerShell 7" : name.toLowerCase() === "powershell.exe" ? "PowerShell" : name;
+}
+
+export function defaultTerminalShellLabel(): string {
+	try { return terminalShellLabel(terminalShell()); } catch { return "Shell"; }
 }
 export function terminalHostPath(): string {
 	const source = fileURLToPath(new URL("./terminal-host.ts", import.meta.url));
@@ -49,7 +69,7 @@ export class TerminalSession {
 			this.identity = await processIdentity(child.pid!); if (!this.identity) throw new Error("TERMINAL_HOST_MISSING");
 			if (this.closed) throw new Error("TERMINAL_CLOSED");
 			const env = { ...this.options.env ?? process.env }; delete env.ELECTRON_RUN_AS_NODE;
-			this.send({ type: "start", shell: this.shell, args: this.options.args ?? ["-NoLogo"], cwd: this.options.cwd, env, size: this.options.size });
+			this.send({ type: "start", shell: this.shell, args: this.options.args ?? terminalShellArgs(), cwd: this.options.cwd, env, size: this.options.size });
 			await ready;
 		} catch (error) { await this.stopHost(); throw error; }
 		finally { this.cancelStart = undefined; }
@@ -69,5 +89,5 @@ export class TerminalSession {
 		if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) return;
 		if (this.identity) await stopProcessTree(this.identity, 0); else this.child.disconnect();
 	}
-	get label(): string { return basename(this.shell).toLowerCase() === "pwsh.exe" ? "PowerShell 7" : basename(this.shell); }
+	get label(): string { return terminalShellLabel(this.shell); }
 }
