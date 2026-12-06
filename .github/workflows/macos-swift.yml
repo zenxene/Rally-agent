@@ -1,0 +1,61 @@
+name: macOS Swift app
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "apps/macos/**"
+      - "src/main/sidecar.ts"
+      - ".github/workflows/macos-swift.yml"
+
+jobs:
+  build:
+    name: Swift (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.11.1
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Build sidecar server bundle
+        run: npm run build:server
+      - name: Assemble sidecar bundle
+        run: |
+          mkdir -p sidecar-bundle
+          cp "$(which node)" sidecar-bundle/node
+          cp -R out/server sidecar-bundle/server
+          cp -RL node_modules sidecar-bundle/node_modules
+          cp -R skills sidecar-bundle/skills
+          ls sidecar-bundle/server/src/main/sidecar.ts
+      - name: Build Rally.app
+        env:
+          RALLY_SIDECAR_BUNDLE: ${{ github.workspace }}/sidecar-bundle
+        run: bash apps/macos/scripts/build-app.sh apps/macos/dist
+      - name: Verify architecture
+        run: |
+          file apps/macos/dist/Rally.app/Contents/MacOS/RallyMac
+          file apps/macos/dist/Rally.app/Contents/Resources/sidecar/node
+          codesign --verify --deep --strict apps/macos/dist/Rally.app
+      - name: Smoke test sidecar handshake
+        run: |
+          export HOME="$(mktemp -d)"
+          RALLY_SMOKE=1 apps/macos/dist/Rally.app/Contents/MacOS/RallyMac | tee smoke.log
+          grep -q RALLY_SMOKE_OK smoke.log
+      - name: Package app
+        run: ditto -c -k --keepParent apps/macos/dist/Rally.app "Rally-swift-${{ matrix.arch }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rally-swift-${{ matrix.arch }}
+          path: Rally-swift-${{ matrix.arch }}.zip
+          retention-days: 14
