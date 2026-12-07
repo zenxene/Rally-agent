@@ -19,6 +19,8 @@ final class SidecarManager: ObservableObject {
     @Published private(set) var workspaceState: JSONValue?
     @Published private(set) var identityState: JSONValue?
     @Published private(set) var recentEvents: [String] = []
+    @Published private(set) var chatState: ChatState?
+    @Published private(set) var taskBoard: TaskBoard?
     @Published private(set) var lastError: String?
 
     private var process: Process?
@@ -72,10 +74,26 @@ final class SidecarManager: ObservableObject {
             appInfo = try await client.rpc("app:info")
             workspaceState = try await client.rpc("workspace:state")
             identityState = try await client.rpc("identity:state")
+            chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            taskBoard = try await client.rpc("tasks:state").decoded(TaskBoard.self)
             lastError = nil
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    func send(_ text: String) async {
+        guard let client, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        do {
+            _ = try await client.rpc("chat:send", args: [.string(text)])
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func stopChat() async {
+        guard let client else { return }
+        _ = try? await client.rpc("chat:abort")
     }
 
     // MARK: - Launch
@@ -244,6 +262,53 @@ final class SidecarManager: ObservableObject {
             workspaceState = event.data
         case "identity:changed":
             identityState = event.data
+        case "chat:event":
+            applyChat(event.data)
+        case "task:event":
+            applyTask(event.data)
+        default:
+            break
+        }
+    }
+
+    private func applyChat(_ data: JSONValue) {
+        switch data["type"]?.stringValue {
+        case "snapshot":
+            if let state = data["state"]?.decoded(ChatState.self) { chatState = state }
+        case "message":
+            guard let line = data["message"]?.decoded(ChatLine.self), var state = chatState else { return }
+            var messages = state.messages
+            if let index = messages.firstIndex(where: { $0.id == line.id }) {
+                messages[index] = line
+            } else {
+                messages.append(line)
+            }
+            chatState = ChatState(messages: messages, header: state.header, busy: state.busy, model: state.model, notice: state.notice)
+            _ = state
+        case "busy":
+            guard let state = chatState, case .bool(let busy)? = data["busy"] else { return }
+            chatState = ChatState(messages: state.messages, header: state.header, busy: busy, model: state.model, notice: state.notice)
+        case "header":
+            guard let state = chatState, let header = data["header"]?.decoded(ChatHeader.self) else { return }
+            chatState = ChatState(messages: state.messages, header: header, busy: state.busy, model: state.model, notice: state.notice)
+        default:
+            break
+        }
+    }
+
+    private func applyTask(_ data: JSONValue) {
+        switch data["type"]?.stringValue {
+        case "snapshot", "deleted":
+            if let board = data["board"]?.decoded(TaskBoard.self) { taskBoard = board }
+        case "task":
+            guard let task = data["task"]?.decoded(TaskSummary.self), let board = taskBoard else { return }
+            var tasks = board.tasks
+            if let index = tasks.firstIndex(where: { $0.id == task.id }) {
+                tasks[index] = task
+            } else {
+                tasks.append(task)
+            }
+            taskBoard = TaskBoard(tasks: tasks, active: board.active, limit: board.limit, autoApprove: board.autoApprove)
         default:
             break
         }
