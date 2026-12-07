@@ -9,6 +9,7 @@ struct ContentView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("rally.seedPreset") private var seedPreset = "mist"
+    @AppStorage("rally.themeMode") private var themeMode = "system"
 
     @State private var ratio: CGFloat = 0.55
     @State private var rightOpen = false
@@ -20,13 +21,26 @@ struct ContentView: View {
         RallyTheme.preset(seedPreset, dark: colorScheme == .dark)
     }
 
+    private var preferredScheme: ColorScheme? {
+        switch themeMode {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
-            HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                TitleBarView(rightOpen: $rightOpen, seedPreset: $seedPreset, themeMode: $themeMode)
+                HStack(spacing: 0) {
                 ChatPanelView(rightOpen: $rightOpen)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(theme.surface)
                     .clipShape(RoundedRectangle(cornerRadius: 26))
+                    .overlay(RoundedRectangle(cornerRadius: 26)
+                        .stroke(theme.outlineVariant.opacity(0.35), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.14), radius: 18, y: 6)
 
                 if rightOpen {
                     divider(totalWidth: geo.size.width)
@@ -36,16 +50,36 @@ struct ContentView: View {
                         .frame(maxHeight: .infinity)
                         .background(theme.surface)
                         .clipShape(RoundedRectangle(cornerRadius: 26))
+                        .overlay(RoundedRectangle(cornerRadius: 26)
+                            .stroke(theme.outlineVariant.opacity(0.35), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.14), radius: 18, y: 6)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+                .padding(.top, 2)
             }
-            .padding(8)
             .frame(width: geo.size.width, height: geo.size.height)
             .background(theme.surfaceContainer)
             .animation(.spring(response: 0.45, dampingFraction: 0.86), value: rightOpen)
         }
         .environment(\.rallyTheme, theme)
         .foregroundStyle(theme.onSurface)
+        .preferredColorScheme(preferredScheme)
+        .background {
+            Group {
+                Button("") { withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { rightOpen.toggle() } }
+                    .keyboardShortcut("b", modifiers: .command)
+                Button("") {}
+                    .keyboardShortcut("k", modifiers: .command)
+                Button("") {}
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+        }
     }
 
     private func divider(totalWidth: CGFloat) -> some View {
@@ -89,6 +123,117 @@ struct ContentView: View {
                 }
             }
         )
+    }
+}
+
+
+// MARK: - Title bar
+
+/// Seed presets mirroring md3/theme.ts SEED_PRESETS.
+let seedPresets: [(id: String, name: String, hex: String)] = [
+    ("mist", "雾霭蓝", "#33658E"),
+    ("cocoa", "暖砂可可", "#8F6249"),
+    ("seafoam", "海盐青", "#0F7E7B"),
+    ("iris", "鸢尾紫", "#6854A4"),
+    ("orbit", "星轨靛", "#5263E0"),
+    ("sage", "苔原松", "#3B6C4E"),
+]
+
+/// Original TitleBar (h-9): traffic-light inset, search, menu icon group;
+/// seed dots on the right are the Swift edition's quick theme switch.
+struct TitleBarView: View {
+    @Environment(\.rallyTheme) private var theme
+    @Binding var rightOpen: Bool
+    @Binding var seedPreset: String
+    @Binding var themeMode: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Color.clear.frame(width: 76, height: 1)
+            RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)", size: 28) {}
+            menu("doc", help: "文件") {
+                Button("新建会话") {}
+                Button(rightOpen ? "隐藏右侧栏" : "显示右侧栏") {
+                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { rightOpen.toggle() }
+                }
+                Divider()
+                Button("命令面板…") {}
+            }
+            menu("pencil", help: "编辑") {
+                Button("撤销") {}.disabled(true)
+                Button("重做") {}.disabled(true)
+                Divider()
+                Button("剪切") {}.disabled(true)
+                Button("复制") {}.disabled(true)
+                Button("粘贴") {}.disabled(true)
+            }
+            menu("eye", help: "查看") {
+                modeButton("light", "浅色", "sun.max")
+                modeButton("dark", "深色", "moon")
+                modeButton("system", "跟随系统", "circle.lefthalf.filled")
+                Divider()
+                Menu("主题种子") {
+                    ForEach(seedPresets, id: \.id) { preset in
+                        Button {
+                            seedPreset = preset.id
+                        } label: {
+                            Label(preset.name,
+                                  systemImage: seedPreset == preset.id ? "checkmark" : "circle.fill")
+                        }
+                    }
+                }
+            }
+            menu("gearshape", help: "设置") {
+                Button("设置…") {}
+                Button("外观…") {}
+            }
+            Spacer()
+            HStack(spacing: 7) {
+                ForEach(seedPresets, id: \.id) { preset in
+                    Button {
+                        seedPreset = preset.id
+                    } label: {
+                        Circle()
+                            .fill(Color(hex: preset.hex))
+                            .frame(width: 14, height: 14)
+                            .overlay(Circle().stroke(
+                                seedPreset == preset.id ? theme.onSurface : theme.outlineVariant.opacity(0.6),
+                                lineWidth: seedPreset == preset.id ? 2 : 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help(preset.name)
+                }
+            }
+            .padding(.trailing, 12)
+        }
+        .frame(height: 36)
+    }
+
+    private func menu<Content: View>(_ systemName: String, help: String,
+                                     @ViewBuilder content: () -> Content) -> some View {
+        Menu {
+            content()
+        } label: {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(theme.onSurfaceVariant)
+                .frame(width: 28, height: 28)
+                .background(theme.surfaceContainerHigh.opacity(0.55))
+                .clipShape(Circle())
+                .overlay(Circle().stroke(theme.outlineVariant.opacity(0.35), lineWidth: 1))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(help)
+    }
+
+    private func modeButton(_ mode: String, _ title: String, _ icon: String) -> some View {
+        Button {
+            themeMode = mode
+        } label: {
+            Label(title, systemImage: themeMode == mode ? "checkmark" : icon)
+        }
     }
 }
 
@@ -216,16 +361,29 @@ struct ChatPanelView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 380)
                 .padding(.top, 8)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                ForEach(suggestions, id: \.self) { suggestion in
+                    SuggestionCard(text: suggestion) { draft = suggestion }
+                }
+            }
+            .frame(maxWidth: 460)
+            .padding(.top, 24)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 48)
     }
 
+    private let suggestions = [
+        "梳理这个仓库的结构", "帮我规划今天的任务",
+        "检查最近的改动", "写一份周报草稿",
+    ]
+
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 6) {
             IconButtonView(systemName: "paperclip", help: "添加附件") {}
             IconButtonView(systemName: "text.quote", help: "引用") {}
-            TextField("输入消息…", text: $draft, axis: .vertical)
+            TextField("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14.5))
                 .lineLimit(1...6)
@@ -268,6 +426,7 @@ struct ChatPanelView: View {
             RoundedRectangle(cornerRadius: 26)
                 .stroke(theme.outlineVariant.opacity(0.6), lineWidth: 1)
         )
+        .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
         .frame(maxWidth: .infinity)
         .onAppear { composerFocused = true }
     }
@@ -281,6 +440,30 @@ struct ChatPanelView: View {
         guard !text.isEmpty else { return }
         draft = ""
         Task { await sidecar.send(text) }
+    }
+}
+
+struct SuggestionCard: View {
+    @Environment(\.rallyTheme) private var theme
+    let text: String
+    var action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(theme.onSurfaceVariant)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(hovering ? theme.surfaceContainerHigh : theme.surfaceContainerLow)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16)
+                    .stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -469,6 +652,8 @@ struct PresenceCapsuleView: View {
             .padding(.vertical, 6)
             .background(theme.surfaceContainerHigh.opacity(0.92))
             .clipShape(Capsule())
+            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.45), lineWidth: 1))
+            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
         }
         .buttonStyle(.plain)
         .help("打开工位")
@@ -481,56 +666,182 @@ struct WorkstationView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.rallyTheme) private var theme
     @Binding var rightOpen: Bool
+    @State private var newestFirst = true
+    @State private var filter = "all"
 
     private var tasks: [TaskSummary] { sidecar.taskBoard?.tasks ?? [] }
 
+    private let filters: [(id: String, title: String)] = [
+        ("all", "全部"), ("attention", "待确认"), ("running", "运行中"),
+        ("done", "已完成"), ("failed", "失败"),
+    ]
+
+    private func matches(_ task: TaskSummary, _ id: String) -> Bool {
+        switch id {
+        case "attention":
+            return task.approval != nil
+                || ["needs_gate", "needs_answer", "pending_approval", "blocked", "waiting"].contains(task.status)
+        case "running":
+            return ["running", "working", "executing"].contains(task.status)
+        case "done":
+            return ["done", "completed", "succeeded"].contains(task.status)
+        case "failed":
+            return ["failed", "error", "cancelled", "interrupted"].contains(task.status)
+        default:
+            return true
+        }
+    }
+
+    private var visibleTasks: [TaskSummary] {
+        tasks.filter { matches($0, filter) }
+            .sorted { newestFirst ? $0.createdAt > $1.createdAt : $0.createdAt < $1.createdAt }
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Spacer()
-                    RoundIconButton(systemName: "chevron.right", help: "收起工位") {
-                        rightOpen = false
+        VStack(spacing: 0) {
+            tabHeader
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    businessCard
+                    HStack(spacing: 8) {
+                        Text("任务")
+                            .font(.system(size: 19, weight: .semibold))
+                        Text("\(tasks.count)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(theme.onSecondaryContainer)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(theme.secondaryContainer)
+                            .clipShape(Capsule())
+                        Spacer()
+                        Picker("", selection: $newestFirst) {
+                            Text("最新").tag(true)
+                            Text("最早").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 128)
                     }
-                }
-                VStack(spacing: 0) {
-                    MascotPlaceholder(size: 128)
-                    Text(sidecar.identityState?["name"]?.stringValue ?? "Rally")
-                        .font(.system(size: 36, weight: .semibold))
-                        .padding(.top, 16)
-                }
-                .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
 
-                HStack(spacing: 8) {
-                    Text("任务")
-                        .font(.system(size: 19, weight: .semibold))
-                    Text("\(tasks.count)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(theme.onSecondaryContainer)
-                        .padding(.horizontal, 8)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(filters, id: \.id) { item in
+                                filterChip(item.id, item.title)
+                            }
+                        }
                         .padding(.vertical, 2)
-                        .background(theme.secondaryContainer)
-                        .clipShape(Capsule())
-                    Spacer()
-                }
-                .padding(.top, 8)
+                    }
 
-                if tasks.isEmpty {
-                    Text("还没有任务")
-                        .font(.system(size: 14))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 32)
-                } else {
-                    VStack(spacing: 10) {
-                        ForEach(tasks) { task in
-                            TaskCardView(task: task)
+                    if visibleTasks.isEmpty {
+                        Text(tasks.isEmpty ? "还没有任务" : "没有符合条件的任务")
+                            .font(.system(size: 14))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 32)
+                    } else {
+                        VStack(spacing: 10) {
+                            ForEach(visibleTasks) { task in
+                                TaskCardView(task: task)
+                            }
                         }
                     }
                 }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 24)
             }
-            .padding(24)
         }
+    }
+
+    /// RightPanel 64px header: centered tab capsule bar, collapse at right.
+    private var tabHeader: some View {
+        ZStack {
+            HStack(spacing: 2) {
+                tab("wrench.and.screwdriver", "工位", active: true)
+                tab("cable.connector", "连接", active: false)
+                tab("globe", "浏览器", active: false)
+                tab("terminal", "终端", active: false)
+            }
+            .padding(4)
+            .background(theme.surfaceContainerHigh.opacity(0.92))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
+
+            HStack {
+                Spacer()
+                RoundIconButton(systemName: "sidebar.right", help: "收起右侧栏 (⌘B)", size: 36) {
+                    rightOpen = false
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .frame(height: 64)
+    }
+
+    private func tab(_ icon: String, _ title: String, active: Bool) -> some View {
+        Button {} label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .medium))
+                Text(title)
+                    .font(.system(size: 13, weight: active ? .semibold : .regular))
+            }
+            .foregroundStyle(active ? theme.onSecondaryContainer : theme.onSurfaceVariant)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(active ? theme.secondaryContainer : Color.clear)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(active ? title : "\(title)（后续里程碑）")
+    }
+
+    private var businessCard: some View {
+        VStack(spacing: 0) {
+            MascotPlaceholder(size: 128)
+                .overlay(alignment: .bottomTrailing) {
+                    Button {} label: {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .frame(width: 28, height: 28)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("编辑身份")
+                    .offset(x: 4, y: 4)
+                }
+            Text(sidecar.identityState?["name"]?.stringValue ?? "Rally")
+                .font(.system(size: 36, weight: .semibold))
+                .padding(.top, 16)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 8)
+    }
+
+    private func filterChip(_ id: String, _ title: String) -> some View {
+        let count = tasks.filter { matches($0, id) }.count
+        let selected = filter == id
+        return Button {
+            filter = id
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .opacity(0.75)
+            }
+            .foregroundStyle(selected ? theme.onSecondaryContainer : theme.onSurfaceVariant)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(selected ? theme.secondaryContainer : theme.surfaceContainerHigh.opacity(0.8))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -550,11 +861,11 @@ struct TaskCardView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            CritterView(seed: task.id, size: 40)
+            CritterView(seed: task.id, size: 48)
                 .overlay(alignment: .bottomTrailing) {
                     Circle()
                         .fill(statusColor)
-                        .frame(width: 11, height: 11)
+                        .frame(width: 12, height: 12)
                         .overlay(Circle().stroke(theme.surface, lineWidth: 2))
                 }
             VStack(alignment: .leading, spacing: 6) {
@@ -722,6 +1033,7 @@ struct RoundIconButton: View {
     let systemName: String
     var help: String = ""
     var filled: Bool = false
+    var size: CGFloat = 34
     var action: () -> Void
     @State private var hovering = false
 
@@ -730,13 +1042,15 @@ struct RoundIconButton: View {
             Image(systemName: systemName)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(filled ? theme.onSecondaryContainer : theme.onSurfaceVariant)
-                .frame(width: 34, height: 34)
+                .frame(width: size, height: size)
                 .background(
                     filled
                         ? theme.secondaryContainer
                         : theme.surfaceContainerHigh.opacity(hovering ? 1 : 0.92)
                 )
                 .clipShape(Circle())
+                .overlay(Circle().stroke(theme.outlineVariant.opacity(0.45), lineWidth: 1))
+                .shadow(color: .black.opacity(0.10), radius: 4, y: 1)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }

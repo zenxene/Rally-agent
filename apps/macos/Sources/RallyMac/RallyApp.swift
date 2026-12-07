@@ -25,6 +25,7 @@ struct RallyApp: App {
                     sidecar.start()
                 }
         }
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
 
         MenuBarExtra("Rally", systemImage: sidecar.isRunning ? "bolt.fill" : "bolt.slash") {
