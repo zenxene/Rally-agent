@@ -46,12 +46,16 @@ IDENTITY="${RALLY_SIGN_IDENTITY:--}"
 if [ -d "$APP/Contents/Resources/sidecar" ]; then
   find "$APP/Contents/Resources/sidecar" -type f -print0 | while IFS= read -r -d '' file; do
     if file "$file" | grep -q "Mach-O"; then
-      codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$file"
+      codesign --force --options runtime --timestamp=none --entitlements Resources/entitlements.plist --sign "$IDENTITY" "$file"
     fi
   done
 fi
 # --deep also seals nested code the file scan can miss (frameworks, helper
 # bundles inside node_modules), so `codesign --verify --deep --strict` passes.
-codesign --force --deep --options runtime --timestamp=none --sign "$IDENTITY" "$APP"
+codesign --force --deep --options runtime --timestamp=none --entitlements Resources/entitlements.plist --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
+if [ -f "$APP/Contents/Resources/sidecar/node" ]; then
+  codesign -d --entitlements :- "$APP/Contents/Resources/sidecar/node" 2>/dev/null | grep -q "allow-jit" \
+    || { echo "sidecar node is missing allow-jit entitlement" >&2; exit 1; }
+fi
 echo "Built $APP"
