@@ -76,6 +76,12 @@ esac
 if [ -n "$WANT_ARCH" ]; then
   FAIL=0
   while IFS= read -r -d '' file; do
+    # node-pty ships prebuilds for every platform; only the target-arch
+    # darwin prebuild is ever loaded, the rest are inert payload.
+    case "$file" in
+      */prebuilds/darwin-"$WANT_ARCH"/*) ;;
+      */prebuilds/*) continue ;;
+    esac
     if file "$file" | grep -q "Mach-O"; then
       ARCHS="$(lipo -archs "$file" 2>/dev/null || true)"
       case " $ARCHS " in
