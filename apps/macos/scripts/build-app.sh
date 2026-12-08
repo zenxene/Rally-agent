@@ -18,12 +18,15 @@ esac
 cd "$(dirname "$0")/.."
 APP="$OUT/Rally.app"
 
-ARCH_ARGS=()
+# macOS stock bash 3.2 treats empty arrays as unbound under set -u, so
+# branch explicitly instead of expanding a possibly-empty array.
 if [ -n "${RALLY_SWIFT_ARCH:-}" ]; then
-  ARCH_ARGS=(--arch "$RALLY_SWIFT_ARCH")
+  swift build -c release --arch "$RALLY_SWIFT_ARCH"
+  BIN="$(swift build -c release --arch "$RALLY_SWIFT_ARCH" --show-bin-path)/RallyMac"
+else
+  swift build -c release
+  BIN="$(swift build -c release --show-bin-path)/RallyMac"
 fi
-swift build -c release "${ARCH_ARGS[@]}"
-BIN="$(swift build -c release "${ARCH_ARGS[@]}" --show-bin-path)/RallyMac"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
