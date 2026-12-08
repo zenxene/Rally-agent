@@ -44,7 +44,7 @@ Set `RALLY_SIDECAR_BUNDLE` to a directory containing `node` and `server/`
 ## Milestones
 
 M0: sidecar + shell skeleton, menu bar, smoke mode.
-M1 (this): main interface replicating the original renderer (MD3 preset
+M1.5 (this): main interface replicating the original renderer (MD3 preset
 themes, dual panels, chat, workstation; mascot static placeholder).
 M2 usable loop, M3 settings/connectors,
 M4 terminal/browser, M5 switch-over. See the planning doc in the goal
