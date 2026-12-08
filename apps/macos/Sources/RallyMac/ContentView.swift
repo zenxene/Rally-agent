@@ -59,10 +59,6 @@ struct ContentView: View {
                     HStack(spacing: 0) {
                         ZStack(alignment: .topTrailing) {
                             ChatPanelView(highlightedID: $highlightedID,
-                                          onNewConversation: newConversation,
-                                          onCompact: { Task { await sidecar.compactChat() } },
-                                          onSearch: { showSearch = true },
-                                          onSettings: { showSettings = true },
                                           onOpenOverview: {
                                               withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
                                                   rightOpen = true
@@ -71,7 +67,7 @@ struct ContentView: View {
                                           })
                             if workStore.isOpen && rightOpen {
                                 OverviewFloatingCard()
-                                    .padding(.top, 72)
+                                    .padding(.top, 56)
                                     .padding(.trailing, 16)
                                     .transition(.opacity.combined(with: .move(edge: .top)))
                             }
@@ -91,7 +87,7 @@ struct ContentView: View {
                                     WorkstationView(onSettings: { showSettings = true })
                                 }
                             }
-                            .frame(width: max(330, geo.size.width * ratio - 8))
+                            .frame(width: max(330, geo.size.width * ratio - DesignTokens.dividerWidth))
                             .frame(maxHeight: .infinity)
                             .background(theme.surface)
                             .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
@@ -165,7 +161,7 @@ struct ContentView: View {
                 .frame(width: 3, height: dragging ? 60 : 38)
                 .animation(.spring(response: 0.3, dampingFraction: 0.8), value: dragging)
         }
-        .frame(width: 8)
+        .frame(width: DesignTokens.dividerWidth)
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -510,10 +506,6 @@ struct ChatPanelView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.rallyTheme) private var theme
     @Binding var highlightedID: String?
-    var onNewConversation: () -> Void
-    var onCompact: () -> Void
-    var onSearch: () -> Void
-    var onSettings: () -> Void
     var onOpenOverview: () -> Void
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
@@ -544,29 +536,16 @@ struct ChatPanelView: View {
         }
     }
 
-    // 64px frosted header fading into the message list, as in the original.
+    // Frosted header: PresenceCapsule only. New/search/settings live in
+    // the top bar; duplicating them here was removed per real-Mac review.
     private var header: some View {
-        HStack(spacing: 8) {
-            RoundIconButton(systemName: "square.and.pencil", help: "新建对话 (⌘N)") {
-                onNewConversation()
-            }
-            if sidecar.chatState?.header.showCompact ?? false {
-                RoundIconButton(systemName: "wand.and.stars", help: "整理上下文") {
-                    onCompact()
-                }
-            }
+        HStack {
             Spacer()
             PresenceCapsuleView { onOpenOverview() }
             Spacer()
-            RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)") {
-                onSearch()
-            }
-            RoundIconButton(systemName: "gearshape", help: "设置 (⌘,)") {
-                onSettings()
-            }
         }
         .padding(.horizontal, 16)
-        .frame(height: 64)
+        .frame(height: 48)
         .background {
             ZStack {
                 Rectangle().fill(.ultraThinMaterial)
@@ -590,7 +569,7 @@ struct ChatPanelView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 16) {
-                    Color.clear.frame(height: 72)
+                    Color.clear.frame(height: 56)
                     if messages.isEmpty {
                         welcome
                     }
@@ -1015,9 +994,7 @@ struct WorkstationView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            tabHeader
-            ScrollView {
+        ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     businessCard
                     HStack(spacing: 8) {
@@ -1052,7 +1029,7 @@ struct WorkstationView: View {
 
                     if visibleTasks.isEmpty {
                         VStack(spacing: DesignTokens.space3) {
-                            MascotPlaceholder(size: 80)
+                            MascotPlaceholder(size: 64)
                             Text(tasks.isEmpty ? "还没有任务" : "没有符合条件的任务")
                                 .font(DesignTokens.fontBody)
                                 .foregroundStyle(theme.onSurfaceVariant)
@@ -1080,75 +1057,47 @@ struct WorkstationView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 24)
-            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 20)
         }
     }
 
-    /// Overview header: tool entries open work-surface tabs. The only
-    /// right-panel toggle lives in the top bar (no duplicate here).
-    private var tabHeader: some View {
-        HStack(spacing: 2) {
-            tab("wrench.and.screwdriver", "工位", active: true) { workStore.closeAll() }
-            ForEach(WorkSurfaceRegistry.tools.filter { $0.id != "task" }) { tool in
-                tab(tool.icon, tool.title, active: false) {
-                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
-                        workStore.open(toolID: tool.id)
-                    }
-                }
-            }
-        }
-        .padding(4)
-        .background(theme.surfaceContainerHigh.opacity(0.92))
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
-        .frame(maxWidth: .infinity)
-        .frame(height: 64)
-    }
-
-    private func tab(_ icon: String, _ title: String, active: Bool,
-                     action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(DesignTokens.fontCaption.weight(.medium))
-                Text(title)
-                    .font(DesignTokens.fontLabel)
-            }
-            .foregroundStyle(active ? theme.onSecondaryContainer : theme.onSurfaceVariant)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(active ? theme.secondaryContainer : Color.clear)
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .help(active ? title : "在工作面打开\(title)")
-    }
-
+    /// Compact horizontal identity row (TRAE-style content-first top):
+    /// mascot + name + status line, edit button trailing.
     private var businessCard: some View {
-        VStack(spacing: 0) {
-            MascotPlaceholder(size: 80)
-                .overlay(alignment: .bottomTrailing) {
-                    Button(action: onSettings) {
-                        Image(systemName: "pencil")
-                            .font(DesignTokens.fontCaption.weight(.medium))
-                            .foregroundStyle(theme.onSurfaceVariant)
-                            .frame(width: 28, height: 28)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .help("编辑身份")
-                    .offset(x: 4, y: 4)
-                }
-            Text(sidecar.identityState?["name"]?.stringValue ?? "Rally")
-                .font(DesignTokens.fontIdentity)
-                .padding(.top, 16)
+        HStack(spacing: 14) {
+            MascotPlaceholder(size: 56)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(sidecar.identityState?["name"]?.stringValue ?? "Rally")
+                    .font(DesignTokens.fontTitle)
+                Text(identityStatus)
+                    .font(DesignTokens.fontCaption)
+                    .foregroundStyle(theme.onSurfaceVariant)
+            }
+            Spacer()
+            Button(action: onSettings) {
+                Image(systemName: "pencil")
+                    .font(DesignTokens.fontCaption.weight(.medium))
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .frame(width: 28, height: 28)
+                    .background(theme.surfaceContainerHigh.opacity(0.8))
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("编辑身份")
         }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 8)
+    }
+
+    private var identityStatus: String {
+        let running = tasks.filter {
+            ["running", "working", "executing"].contains($0.status)
+        }.count
+        let pending = tasks.filter { $0.needsApproval }.count
+        if pending > 0 { return "\(pending) 项待你确认" }
+        if running > 0 { return "\(running) 项任务执行中" }
+        return sidecar.isRunning ? "待命" : "未连接"
     }
 
     private func filterChip(_ id: String, _ title: String) -> some View {

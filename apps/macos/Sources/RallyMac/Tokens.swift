@@ -12,7 +12,8 @@ enum DesignTokens {
     // Layout
     static let sidebarWidth: CGFloat = 240
     static let sidebarRailWidth: CGFloat = 56
-    static let panelInset: CGFloat = 8
+    static let panelInset: CGFloat = 4
+    static let dividerWidth: CGFloat = 4
     static let contentMaxWidth: CGFloat = 720
 
     // Corner radii, three tiers, concentric (outer = inner + inset gap).
