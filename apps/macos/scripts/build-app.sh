@@ -65,9 +65,11 @@ if [ -f "$APP/Contents/Resources/sidecar/node" ]; then
   codesign -d --entitlements :- "$APP/Contents/Resources/sidecar/node" 2>/dev/null | grep -q "allow-jit" \
     || { echo "sidecar node is missing allow-jit entitlement" >&2; exit 1; }
 fi
-# Static architecture gate: every Mach-O we ship must match the target arch
-# (universal binaries containing it are fine). This catches wrong-arch native
-# pieces in cross-builds, which otherwise fail only on a real Mac.
+# Static architecture gate: the binaries we actually execute must match the
+# target arch (universal containing it is fine). node_modules carries inert
+# other-platform payload, so the gate scopes to the app binary, the sidecar
+# node, and node-pty's target-arch prebuild. This catches wrong-arch pieces
+# in cross-builds, which otherwise fail only on a real Mac.
 case "${RALLY_SWIFT_ARCH:-$(uname -m)}" in
   arm64) WANT_ARCH=arm64; PREBUILD_ARCH=arm64 ;;
   x86_64) WANT_ARCH=x86_64; PREBUILD_ARCH=x64 ;;
@@ -75,22 +77,18 @@ case "${RALLY_SWIFT_ARCH:-$(uname -m)}" in
 esac
 if [ -n "$WANT_ARCH" ]; then
   FAIL=0
-  while IFS= read -r -d '' file; do
-    # node-pty ships prebuilds for every platform; only the target-arch
-    # darwin prebuild is ever loaded, the rest are inert payload.
-    case "$file" in
-      */prebuilds/darwin-"$PREBUILD_ARCH"/*) ;;
-      */prebuilds/*) continue ;;
+  for file in "$APP/Contents/MacOS/RallyMac" \
+              "$APP/Contents/Resources/sidecar/node" \
+              "$APP/Contents/Resources/sidecar/node_modules/node-pty/prebuilds/darwin-$PREBUILD_ARCH/pty.node" \
+              "$APP/Contents/Resources/sidecar/node_modules/node-pty/prebuilds/darwin-$PREBUILD_ARCH/spawn-helper"; do
+    [ -f "$file" ] || continue
+    ARCHS="$(lipo -archs "$file" 2>/dev/null || true)"
+    case " $ARCHS " in
+      *" $WANT_ARCH "*) ;;
+      *) echo "wrong arch ($ARCHS, want $WANT_ARCH): $file" >&2; FAIL=1 ;;
     esac
-    if file "$file" | grep -q "Mach-O"; then
-      ARCHS="$(lipo -archs "$file" 2>/dev/null || true)"
-      case " $ARCHS " in
-        *" $WANT_ARCH "*) ;;
-        *) echo "wrong arch ($ARCHS, want $WANT_ARCH): $file" >&2; FAIL=1 ;;
-      esac
-    fi
-  done < <(find "$APP/Contents" -type f -print0)
+  done
   [ "$FAIL" -eq 0 ] || { echo "architecture gate failed" >&2; exit 1; }
-  echo "Architecture gate passed: all Mach-O contain $WANT_ARCH"
+  echo "Architecture gate passed: executed binaries contain $WANT_ARCH"
 fi
 echo "Built $APP"
