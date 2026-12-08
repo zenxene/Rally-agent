@@ -96,6 +96,68 @@ final class SidecarManager: ObservableObject {
         _ = try? await client.rpc("chat:abort")
     }
 
+    /// New conversation (chat:newConversation, no args). Refresh after so
+    /// the UI reflects the cleared state even if the event is missed.
+    func newConversation() async {
+        guard let client else { return }
+        do {
+            _ = try await client.rpc("chat:newConversation")
+            chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Compact context without clearing (chat:reset, no args).
+    func compactChat() async {
+        guard let client else { return }
+        do {
+            _ = try await client.rpc("chat:reset")
+            chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func taskDetail(_ taskId: String) async -> TaskSummary? {
+        guard let client else { return nil }
+        return (try? await client.rpc("tasks:detail", args: [.string(taskId)]))?.decoded(TaskSummary.self)
+    }
+
+    func approveTask(_ taskId: String) async {
+        await taskAction("tasks:approve", taskId)
+    }
+
+    func cancelTask(_ taskId: String) async {
+        await taskAction("tasks:cancel", taskId)
+    }
+
+    private func taskAction(_ channel: String, _ taskId: String) async {
+        guard let client else { return }
+        do {
+            let board = try await client.rpc(channel, args: [.string(taskId)])
+            if let decoded = board.decoded(TaskBoard.self) { taskBoard = decoded }
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func updateIdentityName(_ name: String) async {
+        guard let client else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            identityState = try await client.rpc(
+                "identity:update", args: [.object(["name": .string(trimmed)])])
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     // MARK: - Launch
 
     private struct LaunchTarget {

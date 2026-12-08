@@ -26,6 +26,16 @@ struct ChatState: Decodable, Equatable {
     let notice: String?
 }
 
+struct TaskApproval: Decodable, Equatable {
+    let state: String
+}
+
+struct TaskReport: Decodable, Equatable {
+    let state: String
+    let summary: String
+    let at: Double
+}
+
 struct TaskSummary: Decodable, Identifiable, Equatable {
     let id: String
     let title: String
@@ -34,8 +44,16 @@ struct TaskSummary: Decodable, Identifiable, Equatable {
     let cwd: String
     let createdAt: Double
     let updatedAt: Double
-    let approval: String?
+    // approval is an object in task.ts, not a string; decoding it as
+    // String? made the whole board fail whenever a task existed.
+    let approval: TaskApproval?
     let note: String?
+    let durationMs: Double?
+    let lastReport: TaskReport?
+    let mode: String?
+    let changedFiles: [String]?
+
+    var needsApproval: Bool { approval?.state == "pending" }
 }
 
 struct TaskBoard: Decodable, Equatable {

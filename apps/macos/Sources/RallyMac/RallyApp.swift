@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWindow.didResizeNotification,
             NSWindow.didEnterFullScreenNotification,
             NSWindow.didExitFullScreenNotification,
+            NSWindow.didUpdateNotification,
             NSApplication.didBecomeActiveNotification,
         ]
         for name in names {
@@ -81,14 +82,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for window in NSApp.windows { syncTrafficLights(window) }
     }
 
-    /// Center the three standard window buttons on barCenterY. The button
-    /// superview (titlebar container) may be flipped; handle both. No
-    /// hard-coded y: everything derives from DesignTokens.barHeight.
+    /// Make the titlebar container exactly barHeight tall, anchored to the
+    /// window top, and center the three standard window buttons on
+    /// barCenterY. Resizing the container (not just moving buttons) stops
+    /// AppKit layout from resetting the buttons to the default ~28pt
+    /// titlebar geometry on the next pass. No hard-coded y: everything
+    /// derives from DesignTokens.barHeight. didUpdate re-syncs after any
+    /// system relayout; the equality guards keep it from looping.
     private func syncTrafficLights(_ window: NSWindow) {
         guard window.styleMask.contains(.titled) else { return }
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.styleMask.insert(.fullSizeContentView)
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        guard let close = window.standardWindowButton(.closeButton),
+              let titlebar = close.superview else { return }
+        // titlebar is NSTitlebarView inside NSTitlebarContainerView; resize
+        // the container so its height is the bar height.
+        if let container = titlebar.superview {
+            var frame = container.frame
+            let targetY = window.frame.height - DesignTokens.barHeight
+            if abs(frame.height - DesignTokens.barHeight) > 0.5
+                || abs(frame.origin.y - targetY) > 0.5 {
+                frame.origin.y = targetY
+                frame.size.height = DesignTokens.barHeight
+                container.frame = frame
+            }
+        }
+        if abs(titlebar.frame.height - DesignTokens.barHeight) > 0.5 {
+            var frame = titlebar.frame
+            frame.origin.y = 0
+            frame.size.height = DesignTokens.barHeight
+            titlebar.frame = frame
+        }
         for type in [NSWindow.ButtonType.closeButton,
                      .miniaturizeButton, .zoomButton] {
             guard let button = window.standardWindowButton(type),
@@ -100,7 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 frame.origin.y = superview.bounds.height
                     - DesignTokens.barCenterY - frame.height / 2
             }
-            button.frame = frame
+            if abs(button.frame.origin.y - frame.origin.y) > 0.5 {
+                button.frame = frame
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// M1.6 main interface: three-column skeleton (left nav + conversation
 /// surface + overview workstation), barHeight=40 coaxial top bar, panel
@@ -9,6 +10,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("rally.seedPreset") private var seedPreset = "mist"
     @AppStorage("rally.themeMode") private var themeMode = "system"
+    @StateObject private var workStore = WorkSurfaceStore()
 
     @State private var ratio: CGFloat = 0.55
     @State private var rightOpen = true
@@ -16,6 +18,9 @@ struct ContentView: View {
     @State private var dragging = false
     @State private var dragStartX: CGFloat?
     @State private var dragStartRatio: CGFloat = 0.55
+    @State private var showSearch = false
+    @State private var showSettings = false
+    @State private var highlightedID: String?
 
     private var theme: RallyTheme {
         RallyTheme.preset(seedPreset, dark: colorScheme == .dark)
@@ -30,47 +35,96 @@ struct ContentView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
+        // One full-width top bar occupying the window's top barHeight
+        // points; ignoresSafeArea is what lets it sit in the titlebar zone
+        // instead of being pushed below it (the M1.6 screenshot bug).
+        VStack(spacing: 0) {
+            TitleBarView(leftCollapsed: $leftCollapsed, rightOpen: $rightOpen,
+                         onSearch: { showSearch = true },
+                         onNewConversation: newConversation,
+                         onCompact: { Task { await sidecar.compactChat() } },
+                         onSettings: { showSettings = true })
             HStack(spacing: 0) {
                 LeftNavView(collapsed: leftCollapsed,
-                            seedPreset: $seedPreset, themeMode: $themeMode)
+                            seedPreset: $seedPreset, themeMode: $themeMode,
+                            onNewConversation: newConversation,
+                            onSearch: { showSearch = true },
+                            onSettings: { showSettings = true },
+                            onCurrentConversation: { highlightedID = nil })
                     .frame(width: leftCollapsed
                            ? DesignTokens.sidebarRailWidth
                            : DesignTokens.sidebarWidth)
 
-                VStack(spacing: 0) {
-                    TitleBarView(rightOpen: $rightOpen, themeMode: $themeMode)
+                GeometryReader { geo in
                     HStack(spacing: 0) {
-                        ChatPanelView(rightOpen: $rightOpen)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(theme.surface)
-                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
-                            .shadow(color: .black.opacity(0.10), radius: 16, y: 4)
+                        ZStack(alignment: .topTrailing) {
+                            ChatPanelView(highlightedID: $highlightedID,
+                                          onNewConversation: newConversation,
+                                          onCompact: { Task { await sidecar.compactChat() } },
+                                          onSearch: { showSearch = true },
+                                          onSettings: { showSettings = true },
+                                          onOpenOverview: {
+                                              withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                                                  rightOpen = true
+                                                  workStore.closeAll()
+                                              }
+                                          })
+                            if workStore.isOpen && rightOpen {
+                                OverviewFloatingCard()
+                                    .padding(.top, 72)
+                                    .padding(.trailing, 16)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(theme.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
+                        .shadow(color: .black.opacity(0.10), radius: 16, y: 4)
 
                         if rightOpen {
                             divider(totalWidth: geo.size.width)
 
-                            WorkstationView(rightOpen: $rightOpen)
-                                .frame(width: max(330, geo.size.width * ratio - 8))
-                                .frame(maxHeight: .infinity)
-                                .background(theme.surface)
-                                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
-                                .shadow(color: .black.opacity(0.10), radius: 16, y: 4)
-                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                            Group {
+                                if workStore.isOpen {
+                                    WorkSurfaceView()
+                                } else {
+                                    WorkstationView(onSettings: { showSettings = true })
+                                }
+                            }
+                            .frame(width: max(330, geo.size.width * ratio - 8))
+                            .frame(maxHeight: .infinity)
+                            .background(theme.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
+                            .shadow(color: .black.opacity(0.10), radius: 16, y: 4)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
                     .padding(.horizontal, DesignTokens.panelInset)
                     .padding(.bottom, DesignTokens.panelInset)
+                    .padding(.top, DesignTokens.panelInset)
                 }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .background(theme.surfaceContainer)
-            .animation(.spring(response: 0.45, dampingFraction: 0.86), value: rightOpen)
-            .animation(.spring(response: 0.45, dampingFraction: 0.86), value: leftCollapsed)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.surfaceContainer)
+        .ignoresSafeArea(.container, edges: .top)
+        .animation(.spring(response: 0.45, dampingFraction: 0.86), value: rightOpen)
+        .animation(.spring(response: 0.45, dampingFraction: 0.86), value: leftCollapsed)
+        .animation(.spring(response: 0.45, dampingFraction: 0.86), value: workStore.isOpen)
         .environment(\.rallyTheme, theme)
+        .environmentObject(workStore)
         .foregroundStyle(theme.onSurface)
         .preferredColorScheme(preferredScheme)
+        .sheet(isPresented: $showSearch) {
+            SearchSheet(highlightedID: $highlightedID)
+                .environment(\.rallyTheme, theme)
+                .environmentObject(sidecar)
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(seedPreset: $seedPreset, themeMode: $themeMode)
+                .environment(\.rallyTheme, theme)
+                .environmentObject(sidecar)
+        }
         .background {
             Group {
                 Button("") {
@@ -85,15 +139,22 @@ struct ContentView: View {
                     }
                 }
                 .keyboardShortcut("b", modifiers: [.command, .option])
-                Button("") {}
+                Button("") { showSearch = true }
                     .keyboardShortcut("k", modifiers: .command)
-                Button("") {}
+                Button("") { showSettings = true }
                     .keyboardShortcut(",", modifiers: .command)
+                Button("") { newConversation() }
+                    .keyboardShortcut("n", modifiers: .command)
             }
             .opacity(0)
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
         }
+    }
+
+    private func newConversation() {
+        highlightedID = nil
+        Task { await sidecar.newConversation() }
     }
 
     private func divider(totalWidth: CGFloat) -> some View {
@@ -153,78 +214,65 @@ let seedPresets: [(id: String, name: String, hex: String)] = [
     ("sage", "苔原松", "#3B6C4E"),
 ]
 
-/// M1.6 top bar: height is DesignTokens.barHeight, controls centered on
-/// barCenterY, coaxial with the traffic lights (synced in AppDelegate).
-/// Seed dots moved to the left nav bottom; the right end holds the
-/// overview-panel toggle (work-surface tool buttons land there in M1.7).
+/// Single-row top bar, full window width, height DesignTokens.barHeight.
+/// Traffic lights occupy the leading 78pt (synced in AppDelegate); the
+/// left-nav collapse button sits immediately right of them, then search /
+/// new / compact / settings, work-surface tool entries and the one and
+/// only right-panel toggle at the trailing end. Every control is wired.
 struct TitleBarView: View {
     @Environment(\.rallyTheme) private var theme
+    @EnvironmentObject private var workStore: WorkSurfaceStore
+    @Binding var leftCollapsed: Bool
     @Binding var rightOpen: Bool
-    @Binding var themeMode: String
+    var onSearch: () -> Void
+    var onNewConversation: () -> Void
+    var onCompact: () -> Void
+    var onSettings: () -> Void
 
     var body: some View {
         HStack(spacing: 6) {
-            RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)", size: 28) {}
-            menu("doc", help: "文件") {
-                Button("新建会话") {}
-                Button(rightOpen ? "隐藏右侧栏" : "显示右侧栏") {
-                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { rightOpen.toggle() }
+            // Traffic-light zone: three 14pt buttons starting at x=12 with
+            // 8pt gaps end at x=70; 78 leaves the collapse button clear.
+            Color.clear.frame(width: 78, height: 1)
+            RoundIconButton(systemName: "sidebar.left",
+                            help: leftCollapsed ? "展开左侧栏 (⌘B)" : "折叠左侧栏 (⌘B)",
+                            filled: leftCollapsed, size: 28) {
+                withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                    leftCollapsed.toggle()
                 }
-                Divider()
-                Button("命令面板…") {}
             }
-            menu("pencil", help: "编辑") {
-                Button("撤销") {}.disabled(true)
-                Button("重做") {}.disabled(true)
-                Divider()
-                Button("剪切") {}.disabled(true)
-                Button("复制") {}.disabled(true)
-                Button("粘贴") {}.disabled(true)
+            RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)", size: 28) {
+                onSearch()
             }
-            menu("eye", help: "查看") {
-                modeButton("light", "浅色", "sun.max")
-                modeButton("dark", "深色", "moon")
-                modeButton("system", "跟随系统", "circle.lefthalf.filled")
+            RoundIconButton(systemName: "square.and.pencil", help: "新建对话 (⌘N)", size: 28) {
+                onNewConversation()
             }
-            menu("gearshape", help: "设置") {
-                Button("设置…") {}
-                Button("外观…") {}
+            RoundIconButton(systemName: "wand.and.stars", help: "整理上下文", size: 28) {
+                onCompact()
+            }
+            RoundIconButton(systemName: "gearshape", help: "设置 (⌘,)", size: 28) {
+                onSettings()
             }
             Spacer()
+            ForEach(WorkSurfaceRegistry.tools.filter { $0.id != "task" }) { tool in
+                RoundIconButton(systemName: tool.icon, help: "打开\(tool.title)",
+                                filled: workStore.activeTab?.toolID == tool.id,
+                                size: 28) {
+                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                        rightOpen = true
+                        workStore.open(toolID: tool.id)
+                    }
+                }
+            }
             RoundIconButton(systemName: "sidebar.right",
                             help: rightOpen ? "收起右侧栏 (⌥⌘B)" : "打开右侧栏 (⌥⌘B)",
                             filled: rightOpen, size: 28) {
                 withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { rightOpen.toggle() }
             }
         }
-        .padding(.horizontal, DesignTokens.space3)
+        .padding(.trailing, DesignTokens.space3)
         .frame(height: DesignTokens.barHeight)
-    }
-
-    private func menu<Content: View>(_ systemName: String, help: String,
-                                     @ViewBuilder content: () -> Content) -> some View {
-        Menu {
-            content()
-        } label: {
-            Image(systemName: systemName)
-                .font(DesignTokens.fontLabel.weight(.medium))
-                .foregroundStyle(theme.onSurfaceVariant)
-                .frame(width: 28, height: 28)
-                .background(theme.surfaceContainerHigh.opacity(0.55))
-                .clipShape(Circle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help(help)
-    }
-
-    private func modeButton(_ mode: String, _ title: String, _ icon: String) -> some View {
-        Button {
-            themeMode = mode
-        } label: {
-            Label(title, systemImage: themeMode == mode ? "checkmark" : icon)
-        }
+        .background(theme.surfaceContainer)
     }
 }
 
@@ -239,9 +287,27 @@ struct LeftNavView: View {
     let collapsed: Bool
     @Binding var seedPreset: String
     @Binding var themeMode: String
+    var onNewConversation: () -> Void
+    var onSearch: () -> Void
+    var onSettings: () -> Void
+    var onCurrentConversation: () -> Void
 
     private var identityName: String {
         sidecar.identityState?["name"]?.stringValue ?? "Rally"
+    }
+
+    private var workspacePath: String {
+        sidecar.workspaceState?["defaultWorkspace"]?.stringValue
+            ?? FileManager.default.homeDirectoryForCurrentUser.path
+    }
+
+    private var workspaceName: String {
+        let name = (workspacePath as NSString).lastPathComponent
+        return name.isEmpty ? "当前工作区" : name
+    }
+
+    private func openWorkspaceInFinder() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: workspacePath))
     }
 
     private var currentTitle: String {
@@ -252,9 +318,6 @@ struct LeftNavView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Traffic-light zone: same height as the top bar so the lights
-            // sit inside the nav's chrome, coaxial with toolbar controls.
-            Color.clear.frame(height: DesignTokens.barHeight)
             if collapsed {
                 rail
             } else {
@@ -272,9 +335,9 @@ struct LeftNavView: View {
 
     private var expanded: some View {
         VStack(alignment: .leading, spacing: DesignTokens.space3) {
-            // The single primary action (D8): accent-filled new conversation.
-            // Placeholder action until the session RPC lands in M2.
-            Button {} label: {
+            // The single primary action (D8): accent-filled, wired to
+            // chat:newConversation via the parent.
+            Button(action: onNewConversation) {
                 HStack(spacing: DesignTokens.space2) {
                     Image(systemName: "plus")
                         .font(DesignTokens.fontLabel.weight(.semibold))
@@ -291,7 +354,7 @@ struct LeftNavView: View {
             .buttonStyle(.plain)
             .help("新建对话")
 
-            Button {} label: {
+            Button(action: onSearch) {
                 HStack(spacing: DesignTokens.space2) {
                     Image(systemName: "magnifyingglass")
                         .font(DesignTokens.fontCaption)
@@ -309,10 +372,17 @@ struct LeftNavView: View {
             .help("搜索 (⌘K)")
 
             sectionTitle("项目")
-            // Placeholder project row (M2: real cwd list from sidecar).
-            navRow(icon: "folder", title: "当前工作区", selected: false)
+            Button(action: openWorkspaceInFinder) {
+                navRow(icon: "folder", title: workspaceName, selected: false)
+            }
+            .buttonStyle(.plain)
+            .help("在 Finder 中打开工作区")
             sectionTitle("会话")
-            navRow(icon: "bubble.left", title: currentTitle, selected: true)
+            Button(action: onCurrentConversation) {
+                navRow(icon: "bubble.left", title: currentTitle, selected: true)
+            }
+            .buttonStyle(.plain)
+            .help("回到当前对话")
             // Placeholder: history arrives with the M2 session-list RPC.
             Text("历史会话将在 M2 接入")
                 .font(DesignTokens.fontCaption)
@@ -329,12 +399,20 @@ struct LeftNavView: View {
 
     private var rail: some View {
         VStack(spacing: DesignTokens.space3) {
-            RoundIconButton(systemName: "plus", help: "新建对话", filled: true, size: 32) {}
-            RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)", size: 32) {}
-            RoundIconButton(systemName: "bubble.left", help: currentTitle, size: 32) {}
+            RoundIconButton(systemName: "plus", help: "新建对话 (⌘N)", filled: true, size: 32) {
+                onNewConversation()
+            }
+            RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)", size: 32) {
+                onSearch()
+            }
+            RoundIconButton(systemName: "bubble.left", help: currentTitle, size: 32) {
+                onCurrentConversation()
+            }
             Spacer()
             MascotPlaceholder(size: 28)
-            RoundIconButton(systemName: "gearshape", help: "设置", size: 32) {}
+            RoundIconButton(systemName: "gearshape", help: "设置 (⌘,)", size: 32) {
+                onSettings()
+            }
         }
         .padding(.bottom, DesignTokens.space3)
     }
@@ -418,7 +496,9 @@ struct LeftNavView: View {
                 .font(DesignTokens.fontBody.weight(.medium))
                 .lineLimit(1)
             Spacer()
-            RoundIconButton(systemName: "gearshape", help: "设置", size: 28) {}
+            RoundIconButton(systemName: "gearshape", help: "设置 (⌘,)", size: 28) {
+                onSettings()
+            }
         }
         .padding(.horizontal, DesignTokens.space2)
     }
@@ -429,7 +509,12 @@ struct LeftNavView: View {
 struct ChatPanelView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.rallyTheme) private var theme
-    @Binding var rightOpen: Bool
+    @Binding var highlightedID: String?
+    var onNewConversation: () -> Void
+    var onCompact: () -> Void
+    var onSearch: () -> Void
+    var onSettings: () -> Void
+    var onOpenOverview: () -> Void
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
 
@@ -462,23 +547,22 @@ struct ChatPanelView: View {
     // 64px frosted header fading into the message list, as in the original.
     private var header: some View {
         HStack(spacing: 8) {
-            if sidecar.chatState?.header.showNewConversation ?? true {
-                RoundIconButton(systemName: "square.and.pencil", help: "新对话") {}
-            } else {
-                Color.clear.frame(width: 34, height: 34)
+            RoundIconButton(systemName: "square.and.pencil", help: "新建对话 (⌘N)") {
+                onNewConversation()
             }
             if sidecar.chatState?.header.showCompact ?? false {
-                RoundIconButton(systemName: "wand.and.stars", help: "整理上下文") {}
+                RoundIconButton(systemName: "wand.and.stars", help: "整理上下文") {
+                    onCompact()
+                }
             }
             Spacer()
-            PresenceCapsuleView { rightOpen = true }
+            PresenceCapsuleView { onOpenOverview() }
             Spacer()
-            RoundIconButton(systemName: "magnifyingglass", help: "搜索") {}
-            RoundIconButton(systemName: "gearshape", help: "设置") {}
-            if !rightOpen {
-                RoundIconButton(systemName: "sidebar.right", help: "打开工位", filled: true) {
-                    rightOpen = true
-                }
+            RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)") {
+                onSearch()
+            }
+            RoundIconButton(systemName: "gearshape", help: "设置 (⌘,)") {
+                onSettings()
             }
         }
         .padding(.horizontal, 16)
@@ -511,7 +595,8 @@ struct ChatPanelView: View {
                         welcome
                     }
                     ForEach(messages) { message in
-                        MessageView(message: message)
+                        MessageView(message: message,
+                                    highlighted: message.id == highlightedID)
                             .id(message.id)
                     }
                     Color.clear.frame(height: 8)
@@ -525,6 +610,15 @@ struct ChatPanelView: View {
             }
             .onChange(of: messages.last?.text) { _, _ in
                 scrollToBottom(proxy)
+            }
+            .onChange(of: highlightedID) { _, newValue in
+                if let newValue {
+                    withAnimation(.easeOut(duration: 0.3)) {
+                        proxy.scrollTo(newValue, anchor: .center)
+                    }
+                } else {
+                    scrollToBottom(proxy)
+                }
             }
         }
     }
@@ -568,8 +662,12 @@ struct ChatPanelView: View {
 
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 6) {
-            IconButtonView(systemName: "paperclip", help: "添加附件") {}
-            IconButtonView(systemName: "text.quote", help: "引用") {}
+            IconButtonView(systemName: "paperclip", help: "添加附件") {
+                pickAttachments()
+            }
+            IconButtonView(systemName: "text.quote", help: "引用上一条回复") {
+                quoteLastReply()
+            }
             TextField("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(DesignTokens.fontBodyPlus)
@@ -618,6 +716,29 @@ struct ChatPanelView: View {
         .onAppear { composerFocused = true }
     }
 
+    private func pickAttachments() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.prompt = "添加"
+        if panel.runModal() == .OK {
+            let paths = panel.urls.map { $0.path }.joined(separator: "\n")
+            draft = draft.isEmpty ? paths + "\n" : draft + "\n" + paths + "\n"
+            composerFocused = true
+        }
+    }
+
+    private func quoteLastReply() {
+        guard let last = messages.last(where: { $0.role == "assistant" }) else { return }
+        let quoted = last.text
+            .components(separatedBy: "\n")
+            .map { "> " + $0 }
+            .joined(separator: "\n")
+        draft = draft.isEmpty ? quoted + "\n\n" : draft + "\n" + quoted + "\n\n"
+        composerFocused = true
+    }
+
     private var canSend: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -659,8 +780,17 @@ struct SuggestionCard: View {
 struct MessageView: View {
     @Environment(\.rallyTheme) private var theme
     let message: ChatLine
+    var highlighted: Bool = false
 
     var body: some View {
+        content
+            .padding(highlighted ? 6 : 0)
+            .background(highlighted ? theme.secondaryContainer.opacity(0.55) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusInner))
+    }
+
+    @ViewBuilder
+    private var content: some View {
         switch message.role {
         case "user":
             HStack {
@@ -818,7 +948,7 @@ struct PresenceCapsuleView: View {
             ["running", "working", "executing"].contains($0.status)
         }.count
         if running > 0 { return "工位 \(running) 项执行中" }
-        let pending = tasks.filter { $0.approval != nil }.count
+        let pending = tasks.filter { $0.needsApproval }.count
         if pending > 0 { return "\(pending) 项待你确认" }
         return sidecar.isRunning ? "待命" : "未连接"
     }
@@ -850,8 +980,9 @@ struct PresenceCapsuleView: View {
 
 struct WorkstationView: View {
     @EnvironmentObject private var sidecar: SidecarManager
+    @EnvironmentObject private var workStore: WorkSurfaceStore
     @Environment(\.rallyTheme) private var theme
-    @Binding var rightOpen: Bool
+    var onSettings: () -> Void
     @State private var newestFirst = true
     @State private var filter = "all"
 
@@ -865,7 +996,7 @@ struct WorkstationView: View {
     private func matches(_ task: TaskSummary, _ id: String) -> Bool {
         switch id {
         case "attention":
-            return task.approval != nil
+            return task.needsApproval
                 || ["needs_gate", "needs_answer", "pending_approval", "blocked", "waiting"].contains(task.status)
         case "running":
             return ["running", "working", "executing"].contains(task.status)
@@ -936,7 +1067,15 @@ struct WorkstationView: View {
                     } else {
                         VStack(spacing: 10) {
                             ForEach(visibleTasks) { task in
-                                TaskCardView(task: task)
+                                Button {
+                                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                                        workStore.openTask(task)
+                                    }
+                                } label: {
+                                    TaskCardView(task: task)
+                                }
+                                .buttonStyle(.plain)
+                                .help("在工作面打开任务详情")
                             }
                         }
                     }
@@ -947,33 +1086,30 @@ struct WorkstationView: View {
         }
     }
 
-    /// RightPanel 64px header: centered tab capsule bar, collapse at right.
+    /// Overview header: tool entries open work-surface tabs. The only
+    /// right-panel toggle lives in the top bar (no duplicate here).
     private var tabHeader: some View {
-        ZStack {
-            HStack(spacing: 2) {
-                tab("wrench.and.screwdriver", "工位", active: true)
-                tab("cable.connector", "连接", active: false)
-                tab("globe", "浏览器", active: false)
-                tab("terminal", "终端", active: false)
-            }
-            .padding(4)
-            .background(theme.surfaceContainerHigh.opacity(0.92))
-            .clipShape(Capsule())
-            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
-
-            HStack {
-                Spacer()
-                RoundIconButton(systemName: "sidebar.right", help: "收起右侧栏 (⌥⌘B)", size: 36) {
-                    rightOpen = false
+        HStack(spacing: 2) {
+            tab("wrench.and.screwdriver", "工位", active: true) { workStore.closeAll() }
+            ForEach(WorkSurfaceRegistry.tools.filter { $0.id != "task" }) { tool in
+                tab(tool.icon, tool.title, active: false) {
+                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                        workStore.open(toolID: tool.id)
+                    }
                 }
             }
-            .padding(.horizontal, 12)
         }
+        .padding(4)
+        .background(theme.surfaceContainerHigh.opacity(0.92))
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
+        .frame(maxWidth: .infinity)
         .frame(height: 64)
     }
 
-    private func tab(_ icon: String, _ title: String, active: Bool) -> some View {
-        Button {} label: {
+    private func tab(_ icon: String, _ title: String, active: Bool,
+                     action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(DesignTokens.fontCaption.weight(.medium))
@@ -987,14 +1123,14 @@ struct WorkstationView: View {
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help(active ? title : "\(title)（后续里程碑）")
+        .help(active ? title : "在工作面打开\(title)")
     }
 
     private var businessCard: some View {
         VStack(spacing: 0) {
             MascotPlaceholder(size: 80)
                 .overlay(alignment: .bottomTrailing) {
-                    Button {} label: {
+                    Button(action: onSettings) {
                         Image(systemName: "pencil")
                             .font(DesignTokens.fontCaption.weight(.medium))
                             .foregroundStyle(theme.onSurfaceVariant)
@@ -1075,7 +1211,7 @@ struct TaskCardView: View {
                         .padding(.vertical, 3)
                         .background(theme.secondaryContainer)
                         .clipShape(Capsule())
-                    if task.approval != nil {
+                    if task.needsApproval {
                         Text("待确认")
                             .font(DesignTokens.fontMicro.weight(.semibold))
                             .foregroundStyle(theme.onWarnContainer)
