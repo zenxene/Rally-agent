@@ -32,6 +32,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/RallyMac"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+# Mascot artwork (copy of src/renderer/src/assets/rally-mark.png);
+# MascotImage.swift loads it from the bundle Resources. Unconditional:
 
 # App icon from the shared 1024px master.
 if [ -f ../../build/icon.png ] && command -v iconutil >/dev/null; then
@@ -95,3 +97,4 @@ if [ -n "$WANT_ARCH" ]; then
   echo "Architecture gate passed: executed binaries contain $WANT_ARCH"
 fi
 echo "Built $APP"
+

@@ -18,12 +18,45 @@ struct ChatHeader: Decodable, Equatable {
     let showNewConversation: Bool
 }
 
+/// Identity of the live main conversation (ChatState.conversation in
+/// ipc.ts): minted by chat:newConversation, `at` is epoch milliseconds.
+struct ConversationRef: Decodable, Equatable {
+    let id: String
+    let at: Double
+}
+
 struct ChatState: Decodable, Equatable {
     let messages: [ChatLine]
     let header: ChatHeader
     let busy: Bool
     let model: String?
     let notice: String?
+    let conversation: ConversationRef?
+}
+
+/// One history conversation from the sidecar-only `sessions:list`
+/// channel, derived read-only from chat_reset boundaries in the event
+/// log plus retained message history. Timestamps are epoch milliseconds.
+/// `isCurrent` marks the live conversation; past entries cannot be
+/// switched back to (the runtime has no such operation yet).
+struct SessionSummary: Decodable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    let startedAt: Double
+    let updatedAt: Double
+    let messageCount: Int
+    let isCurrent: Bool
+}
+
+/// Terminal session state (src/shared/terminal.ts TerminalState), as
+/// returned by terminal:create and pushed in terminal:event state events.
+struct TerminalSessionState: Decodable, Identifiable, Equatable {
+    let id: String
+    let cwd: String
+    let shell: String
+    let status: String  // starting | running | exited | error
+    let exitCode: Int?
+    let error: String?
 }
 
 struct TaskApproval: Decodable, Equatable {

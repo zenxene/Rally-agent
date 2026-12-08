@@ -92,7 +92,9 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var seedPreset: String
     @Binding var themeMode: String
+    @Binding var customSeedHex: String
     @State private var name = ""
+    @State private var customHexDraft = ""
     @State private var saving = false
 
     var body: some View {
@@ -107,7 +109,7 @@ struct SettingsSheet: View {
 
             section("身份") {
                 HStack(spacing: 12) {
-                    MascotPlaceholder(size: 40)
+                    MascotImage(size: 40, showStatus: false)
                     TextField("名字", text: $name)
                         .textFieldStyle(.roundedBorder)
                         .font(DesignTokens.fontBody)
@@ -160,17 +162,79 @@ struct SettingsSheet: View {
                         .buttonStyle(.plain)
                         .help(preset.name)
                     }
+                    Button {
+                        if let normalized = normalizedHex(customHexDraft) {
+                            customSeedHex = normalized
+                            seedPreset = CustomSeed.presetID
+                        }
+                    } label: {
+                        VStack(spacing: 6) {
+                            Circle()
+                                .fill(Color(hex: normalizedHex(customHexDraft)
+                                            ?? CustomSeed.defaultHex))
+                                .frame(width: 28, height: 28)
+                                .overlay(Circle().stroke(
+                                    seedPreset == CustomSeed.presetID
+                                        ? theme.onSurface
+                                        : theme.outlineVariant.opacity(0.6),
+                                    lineWidth: seedPreset == CustomSeed.presetID ? 2.5 : 1))
+                                .overlay(
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.9)))
+                            Text("自定义")
+                                .font(DesignTokens.fontMicro)
+                                .foregroundStyle(theme.onSurfaceVariant)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(normalizedHex(customHexDraft) == nil)
+                    .help("应用自定义主题色")
                 }
+                HStack(spacing: 10) {
+                    TextField("#RRGGBB", text: $customHexDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(DesignTokens.fontMono)
+                        .frame(width: 130)
+                        .onSubmit { applyCustomHex() }
+                    Button("应用") { applyCustomHex() }
+                        .disabled(normalizedHex(customHexDraft) == nil)
+                    if !customHexDraft.isEmpty, normalizedHex(customHexDraft) == nil {
+                        Text("格式需为 #RRGGBB")
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(theme.error)
+                    }
+                }
+                Text("自定义色为近似生成，与原版 HCT 精确生成存在色差；上方预设色为精确值。")
+                    .font(DesignTokens.fontCaption)
+                    .foregroundStyle(theme.onSurfaceVariant)
             }
 
             Spacer()
         }
         .padding(24)
-        .frame(width: 480, height: 420)
+        .frame(width: 480, height: 510)
         .background(theme.surface)
         .onAppear {
             name = sidecar.identityState?["name"]?.stringValue ?? "Rally"
+            customHexDraft = customSeedHex
         }
+    }
+
+    /// Accepts "#RRGGBB" (the original's rule) or a bare "RRGGBB";
+    /// returns the canonical "#RRGGBB" uppercase form, nil if invalid.
+    private func normalizedHex(_ raw: String) -> String? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !value.hasPrefix("#") { value = "#" + value }
+        guard CustomSeed.isValid(value) else { return nil }
+        return "#" + value.dropFirst().uppercased()
+    }
+
+    private func applyCustomHex() {
+        guard let normalized = normalizedHex(customHexDraft) else { return }
+        customSeedHex = normalized
+        customHexDraft = normalized
+        seedPreset = CustomSeed.presetID
     }
 
     private func section<Content: View>(_ title: String,

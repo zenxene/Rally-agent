@@ -1,14 +1,18 @@
 import SwiftUI
 import AppKit
 
-/// M1.6 main interface: three-column skeleton (left nav + conversation
-/// surface + overview workstation), barHeight=40 coaxial top bar, panel
-/// radius 14, MD3 tokens from the pre-generated preset table. The mascot
-/// is a static placeholder; MochiMascotSvg animation is a later milestone.
+/// Main interface: three-column skeleton (left nav + conversation
+/// surface + capsule-tab workstation), barHeight=40 coaxial top bar,
+/// panel radius 24 with seed-driven aurora ambient light (P0), MD3
+/// tokens from the pre-generated preset table. The mascot is the real
+/// companion artwork (MascotImage); MochiMascotSvg animation is a later
+/// milestone.
 struct ContentView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("rally.seedPreset") private var seedPreset = "mist"
+    @AppStorage(CustomSeed.storageKey) private var customSeedHex = CustomSeed.defaultHex
     @AppStorage("rally.themeMode") private var themeMode = "system"
     @StateObject private var workStore = WorkSurfaceStore()
 
@@ -23,7 +27,8 @@ struct ContentView: View {
     @State private var highlightedID: String?
 
     private var theme: RallyTheme {
-        RallyTheme.preset(seedPreset, dark: colorScheme == .dark)
+        CustomSeed.resolvedTheme(presetID: seedPreset, customHex: customSeedHex,
+                                 dark: colorScheme == .dark)
     }
 
     private var preferredScheme: ColorScheme? {
@@ -47,6 +52,7 @@ struct ContentView: View {
             HStack(spacing: 0) {
                 LeftNavView(collapsed: leftCollapsed,
                             seedPreset: $seedPreset, themeMode: $themeMode,
+                            customSeedHex: $customSeedHex,
                             onNewConversation: newConversation,
                             onSearch: { showSearch = true },
                             onSettings: { showSettings = true },
@@ -57,39 +63,29 @@ struct ContentView: View {
 
                 GeometryReader { geo in
                     HStack(spacing: 0) {
-                        ZStack(alignment: .topTrailing) {
-                            ChatPanelView(highlightedID: $highlightedID,
-                                          onOpenOverview: {
-                                              withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
-                                                  rightOpen = true
-                                                  workStore.closeAll()
-                                              }
-                                          })
-                            if workStore.isOpen && rightOpen {
-                                OverviewFloatingCard()
-                                    .padding(.top, 56)
-                                    .padding(.trailing, 16)
-                                    .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
-                        }
+                        ChatPanelView(highlightedID: $highlightedID,
+                                      onOpenOverview: {
+                                          withAnimation(DesignTokens.motion(
+                                              DesignTokens.springPanel,
+                                              reduceMotion: reduceMotion)) {
+                                              rightOpen = true
+                                              workStore.showOverview()
+                                          }
+                                      })
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(theme.surface)
+                        .background { ChatAmbientBackground() }
                         .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
                         .shadow(color: .black.opacity(0.10), radius: 16, y: 4)
 
                         if rightOpen {
                             divider(totalWidth: geo.size.width)
 
-                            Group {
-                                if workStore.isOpen {
-                                    WorkSurfaceView()
-                                } else {
-                                    WorkstationView(onSettings: { showSettings = true })
-                                }
+                            WorkSurfaceView {
+                                WorkstationView(onSettings: { showSettings = true })
                             }
                             .frame(width: max(330, geo.size.width * ratio - DesignTokens.dividerWidth))
                             .frame(maxHeight: .infinity)
-                            .background(theme.surface)
+                            .background { WorkstationAmbientBackground() }
                             .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
                             .shadow(color: .black.opacity(0.10), radius: 16, y: 4)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -104,9 +100,8 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.surfaceContainer)
         .ignoresSafeArea(.container, edges: .top)
-        .animation(.spring(response: 0.45, dampingFraction: 0.86), value: rightOpen)
-        .animation(.spring(response: 0.45, dampingFraction: 0.86), value: leftCollapsed)
-        .animation(.spring(response: 0.45, dampingFraction: 0.86), value: workStore.isOpen)
+        .animation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion), value: rightOpen)
+        .animation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion), value: leftCollapsed)
         .environment(\.rallyTheme, theme)
         .environmentObject(workStore)
         .foregroundStyle(theme.onSurface)
@@ -117,20 +112,21 @@ struct ContentView: View {
                 .environmentObject(sidecar)
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(seedPreset: $seedPreset, themeMode: $themeMode)
+            SettingsSheet(seedPreset: $seedPreset, themeMode: $themeMode,
+                          customSeedHex: $customSeedHex)
                 .environment(\.rallyTheme, theme)
                 .environmentObject(sidecar)
         }
         .background {
             Group {
                 Button("") {
-                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                    withAnimation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion)) {
                         leftCollapsed.toggle()
                     }
                 }
                 .keyboardShortcut("b", modifiers: .command)
                 Button("") {
-                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                    withAnimation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion)) {
                         rightOpen.toggle()
                     }
                 }
@@ -159,7 +155,7 @@ struct ContentView: View {
             Capsule()
                 .fill(dragging ? theme.primary : theme.outlineVariant)
                 .frame(width: 3, height: dragging ? 60 : 38)
-                .animation(.spring(response: 0.3, dampingFraction: 0.8), value: dragging)
+                .animation(DesignTokens.motion(DesignTokens.springFast, reduceMotion: reduceMotion), value: dragging)
         }
         .frame(width: DesignTokens.dividerWidth)
         .frame(maxHeight: .infinity)
@@ -189,7 +185,7 @@ struct ContentView: View {
         )
         .simultaneousGesture(
             TapGesture(count: 2).onEnded {
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                withAnimation(DesignTokens.motion(DesignTokens.springLayout, reduceMotion: reduceMotion)) {
                     ratio = 0.55
                 }
             }
@@ -213,11 +209,11 @@ let seedPresets: [(id: String, name: String, hex: String)] = [
 /// Single-row top bar, full window width, height DesignTokens.barHeight.
 /// Traffic lights occupy the leading 78pt (synced in AppDelegate); the
 /// left-nav collapse button sits immediately right of them, then search /
-/// new / compact / settings, work-surface tool entries and the one and
-/// only right-panel toggle at the trailing end. Every control is wired.
+/// new / compact / settings; the trailing end keeps only the right-panel
+/// toggle — tool entries live in the capsule tab bar (P0, as original).
 struct TitleBarView: View {
     @Environment(\.rallyTheme) private var theme
-    @EnvironmentObject private var workStore: WorkSurfaceStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var leftCollapsed: Bool
     @Binding var rightOpen: Bool
     var onSearch: () -> Void
@@ -233,7 +229,7 @@ struct TitleBarView: View {
             RoundIconButton(systemName: "sidebar.left",
                             help: leftCollapsed ? "展开左侧栏 (⌘B)" : "折叠左侧栏 (⌘B)",
                             filled: leftCollapsed, size: 28) {
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                withAnimation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion)) {
                     leftCollapsed.toggle()
                 }
             }
@@ -250,20 +246,10 @@ struct TitleBarView: View {
                 onSettings()
             }
             Spacer()
-            ForEach(WorkSurfaceRegistry.tools.filter { $0.id != "task" }) { tool in
-                RoundIconButton(systemName: tool.icon, help: "打开\(tool.title)",
-                                filled: workStore.activeTab?.toolID == tool.id,
-                                size: 28) {
-                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
-                        rightOpen = true
-                        workStore.open(toolID: tool.id)
-                    }
-                }
-            }
             RoundIconButton(systemName: "sidebar.right",
                             help: rightOpen ? "收起右侧栏 (⌥⌘B)" : "打开右侧栏 (⌥⌘B)",
                             filled: rightOpen, size: 28) {
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { rightOpen.toggle() }
+                withAnimation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion)) { rightOpen.toggle() }
             }
         }
         .padding(.trailing, DesignTokens.space3)
@@ -275,18 +261,23 @@ struct TitleBarView: View {
 // MARK: - Left navigation
 
 /// M1.6 left nav (240px, collapsible to a 56px icon rail with ⌘B).
-/// Session/project rows are placeholders: the sidecar does not expose a
-/// session list yet (M2), so only the current conversation is real.
+/// The session list is real (sidecar `sessions:list`): the current
+/// conversation is highlighted; past conversations are listed with
+/// their age and message count. The runtime cannot switch back to a
+/// past conversation, so tapping one explains that instead of faking
+/// a switch.
 struct LeftNavView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.rallyTheme) private var theme
     let collapsed: Bool
     @Binding var seedPreset: String
     @Binding var themeMode: String
+    @Binding var customSeedHex: String
     var onNewConversation: () -> Void
     var onSearch: () -> Void
     var onSettings: () -> Void
     var onCurrentConversation: () -> Void
+    @State private var sessionNotice: String?
 
     private var identityName: String {
         sidecar.identityState?["name"]?.stringValue ?? "Rally"
@@ -327,6 +318,93 @@ struct LeftNavView: View {
                 theme.surfaceContainer.opacity(0.55)
             }
         }
+        .task { await sidecar.refreshSessions() }
+        .onChange(of: sidecar.chatState?.messages.count) { _, _ in
+            Task { await sidecar.refreshSessions() }
+        }
+    }
+
+    /// Current conversation highlighted; history rows carry relative
+    /// time + message count. Tapping history shows why it cannot be
+    /// reopened (runtime has one live conversation) — never a dead row.
+    @ViewBuilder
+    private var sessionList: some View {
+        if sidecar.sessions.isEmpty {
+            Button(action: onCurrentConversation) {
+                navRow(icon: "bubble.left", title: currentTitle, selected: true)
+            }
+            .buttonStyle(.plain)
+            .help("回到当前对话")
+            Text(sidecar.isRunning ? "暂无历史会话" : "连接后显示历史会话")
+                .font(DesignTokens.fontCaption)
+                .foregroundStyle(theme.onSurfaceVariant.opacity(0.7))
+                .padding(.horizontal, DesignTokens.space3)
+            Spacer()
+        } else {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(sidecar.sessions) { session in
+                        sessionRow(session)
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    private func sessionRow(_ session: SessionSummary) -> some View {
+        let title = session.isCurrent && session.title == "空会话"
+            ? currentTitle : session.title
+        return Button {
+            if session.isCurrent {
+                sessionNotice = nil
+                onCurrentConversation()
+            } else {
+                sessionNotice = "「\(title)」是历史会话。运行时只有一个进行中的对话，暂不支持切换回旧会话继续聊；当前对话不受影响。"
+            }
+        } label: {
+            HStack(alignment: .top, spacing: DesignTokens.space2) {
+                Image(systemName: session.isCurrent ? "bubble.left.fill" : "clock.arrow.circlepath")
+                    .font(DesignTokens.fontCaption)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(DesignTokens.fontBody)
+                        .lineLimit(1)
+                    Text("\(relativeTime(session.updatedAt)) · \(session.messageCount) 条消息\(session.isCurrent ? " · 当前" : "")")
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(theme.onSurfaceVariant.opacity(0.85))
+                        .lineLimit(1)
+                }
+                Spacer()
+                if session.isCurrent, sidecar.chatState?.busy ?? false {
+                    Circle().fill(theme.ok).frame(width: 7, height: 7)
+                        .padding(.top, 5)
+                }
+            }
+            .foregroundStyle(session.isCurrent ? theme.onSecondaryContainer
+                                               : theme.onSurfaceVariant)
+            .padding(.horizontal, DesignTokens.space3)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(session.isCurrent ? theme.secondaryContainer : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(session.isCurrent ? "回到当前对话" : "历史会话暂不支持切换")
+    }
+
+    private func relativeTime(_ ms: Double) -> String {
+        guard ms > 0 else { return "时间未知" }
+        let seconds = Date().timeIntervalSince1970 - ms / 1000
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) 分钟前" }
+        if seconds < 86400 { return "\(Int(seconds / 3600)) 小时前" }
+        if seconds < 86400 * 30 { return "\(Int(seconds / 86400)) 天前" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date(timeIntervalSince1970: ms / 1000))
     }
 
     private var expanded: some View {
@@ -374,18 +452,27 @@ struct LeftNavView: View {
             .buttonStyle(.plain)
             .help("在 Finder 中打开工作区")
             sectionTitle("会话")
-            Button(action: onCurrentConversation) {
-                navRow(icon: "bubble.left", title: currentTitle, selected: true)
+            sessionList
+            if let sessionNotice {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(sessionNotice)
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(theme.onWarnContainer)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        self.sessionNotice = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .frame(width: 16, height: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭提示")
+                }
+                .padding(DesignTokens.space2)
+                .background(theme.warnContainer)
+                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
             }
-            .buttonStyle(.plain)
-            .help("回到当前对话")
-            // Placeholder: history arrives with the M2 session-list RPC.
-            Text("历史会话将在 M2 接入")
-                .font(DesignTokens.fontCaption)
-                .foregroundStyle(theme.onSurfaceVariant.opacity(0.7))
-                .padding(.horizontal, DesignTokens.space3)
-
-            Spacer()
             seedAndThemeRow
             identityRow
         }
@@ -405,7 +492,7 @@ struct LeftNavView: View {
                 onCurrentConversation()
             }
             Spacer()
-            MascotPlaceholder(size: 28)
+            MascotImage(size: 28, showStatus: false)
             RoundIconButton(systemName: "gearshape", help: "设置 (⌘,)", size: 32) {
                 onSettings()
             }
@@ -458,6 +545,28 @@ struct LeftNavView: View {
                 .buttonStyle(.plain)
                 .help(preset.name)
             }
+            Button {
+                if CustomSeed.isValid(customSeedHex) {
+                    seedPreset = CustomSeed.presetID
+                } else {
+                    onSettings()
+                }
+            } label: {
+                Circle()
+                    .fill(Color(hex: CustomSeed.isValid(customSeedHex)
+                                ? customSeedHex : CustomSeed.defaultHex))
+                    .frame(width: 14, height: 14)
+                    .overlay(Circle().stroke(
+                        seedPreset == CustomSeed.presetID
+                            ? theme.onSurface : theme.outlineVariant.opacity(0.6),
+                        lineWidth: seedPreset == CustomSeed.presetID ? 2 : 1))
+                    .overlay(
+                        Image(systemName: "plus")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.9)))
+            }
+            .buttonStyle(.plain)
+            .help("自定义主题色（在设置中编辑 hex）")
             Spacer()
             Menu {
                 modeButton("light", "浅色", "sun.max")
@@ -487,7 +596,7 @@ struct LeftNavView: View {
 
     private var identityRow: some View {
         HStack(spacing: DesignTokens.space2) {
-            MascotPlaceholder(size: 32)
+            MascotImage(size: 32, showStatus: false)
             Text(identityName)
                 .font(DesignTokens.fontBody.weight(.medium))
                 .lineLimit(1)
@@ -508,6 +617,10 @@ struct ChatPanelView: View {
     @Binding var highlightedID: String?
     var onOpenOverview: () -> Void
     @State private var draft = ""
+    @State private var attachments: [String] = []
+    @State private var uploading = false
+    @State private var uploadError: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var composerFocused: Bool
 
     private var messages: [ChatLine] { sidecar.chatState?.messages ?? [] }
@@ -526,6 +639,25 @@ struct ChatPanelView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(theme.warnContainer)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusInner))
+                    .padding(.top, 8)
+            }
+            if uploading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在上传附件…")
+                        .font(DesignTokens.fontCaptionPlus)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                }
+                .padding(.top, 8)
+            }
+            if let uploadError {
+                Text(uploadError)
+                    .font(DesignTokens.fontCaptionPlus)
+                    .foregroundStyle(theme.onErrorContainer)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(theme.errorContainer)
                     .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusInner))
                     .padding(.top, 8)
             }
@@ -611,7 +743,7 @@ struct ChatPanelView: View {
 
     private var welcome: some View {
         VStack(spacing: 0) {
-            MascotPlaceholder(size: 128)
+            MascotImage(size: 128, activity: sidecar.chatState?.header.activity)
             Text("今天要一起推进什么？")
                 .font(DesignTokens.fontTitle)
                 .padding(.top, 20)
@@ -639,60 +771,152 @@ struct ChatPanelView: View {
         "检查最近的改动", "写一份周报草稿",
     ]
 
+    private var recentTasks: [TaskSummary] {
+        Array((sidecar.taskBoard?.tasks ?? [])
+            .sorted { $0.updatedAt > $1.updatedAt }.prefix(8))
+    }
+
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            IconButtonView(systemName: "paperclip", help: "添加附件") {
-                pickAttachments()
-            }
-            IconButtonView(systemName: "text.quote", help: "引用上一条回复") {
-                quoteLastReply()
-            }
-            TextField("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…", text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(DesignTokens.fontBodyPlus)
-                .lineLimit(1...6)
-                .focused($composerFocused)
-                .padding(.vertical, 7)
-            if busy {
-                Button {
-                    Task { await sidecar.stopChat() }
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(DesignTokens.fontCaption.weight(.semibold))
-                        .foregroundStyle(theme.onError)
-                        .frame(width: 34, height: 34)
-                        .background(theme.error)
-                        .clipShape(Circle())
+        VStack(alignment: .leading, spacing: 8) {
+            if !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(attachments, id: \.self) { path in
+                            attachmentChip(path)
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("停止生成")
-            } else {
-                Button(action: sendDraft) {
-                    Image(systemName: "arrow.up")
-                        .font(DesignTokens.fontBody.weight(.semibold))
-                        .foregroundStyle(theme.onPrimary)
-                        .frame(width: 34, height: 34)
-                        .background(canSend ? theme.primary : theme.surfaceContainerHighest)
-                        .clipShape(Circle())
+            }
+            HStack(alignment: .bottom, spacing: 6) {
+                IconButtonView(systemName: "paperclip", help: "添加附件") {
+                    pickAttachments()
                 }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .keyboardShortcut(.return, modifiers: .command)
-                .help("发送（⌘↩）")
+                mentionMenu
+                IconButtonView(systemName: "text.quote", help: "引用上一条回复",
+                               enabled: messages.contains { $0.role == "assistant" }) {
+                    quoteLastReply()
+                }
+                TextField("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(DesignTokens.fontBodyPlus)
+                    .lineLimit(1...6)
+                    .focused($composerFocused)
+                    .padding(.vertical, 7)
+                sendButton
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(maxWidth: DesignTokens.contentMaxWidth)
         .background(theme.surfaceContainerHigh.opacity(0.94))
-        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
+        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusComposer))
         .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.radiusPanel)
-                .stroke(theme.outlineVariant.opacity(0.6), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.radiusComposer)
+                .stroke(composerFocused ? theme.primary.opacity(0.55)
+                                        : theme.outlineVariant.opacity(0.6),
+                        lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
         .frame(maxWidth: .infinity)
+        .animation(DesignTokens.motion(DesignTokens.springLayout,
+                                       reduceMotion: reduceMotion),
+                   value: attachments)
         .onAppear { composerFocused = true }
+    }
+
+    /// @ task reference: inserts "@taskId " into the draft, matching the
+    /// original composer mention behaviour.
+    private var mentionMenu: some View {
+        Menu {
+            if recentTasks.isEmpty {
+                Text("暂无可引用的任务")
+            } else {
+                Section("引用任务") {
+                    ForEach(recentTasks) { task in
+                        Button {
+                            draft += (draft.isEmpty || draft.hasSuffix(" ") ? "" : " ")
+                                + "@\(task.id) "
+                            composerFocused = true
+                        } label: {
+                            Label("\(task.title)（@\(task.id)）",
+                                  systemImage: "checklist")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "at")
+                .font(DesignTokens.fontBody)
+                .foregroundStyle(theme.onSurfaceVariant)
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("引用任务")
+    }
+
+    private func attachmentChip(_ path: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "doc")
+                .font(DesignTokens.fontMicro)
+            Text((path as NSString).lastPathComponent)
+                .font(DesignTokens.fontCaption)
+                .lineLimit(1)
+                .frame(maxWidth: 160)
+            Button {
+                attachments.removeAll { $0 == path }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .frame(width: 16, height: 16)
+                    .background(theme.onSurfaceVariant.opacity(0.14))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
+            .help("移除附件")
+        }
+        .foregroundStyle(theme.onSecondaryContainer)
+        .padding(.leading, 10)
+        .padding(.trailing, 5)
+        .padding(.vertical, 4)
+        .background(theme.secondaryContainer)
+        .clipShape(Capsule())
+        .help(path)
+    }
+
+    /// Send morph: idle circle → sendable rounded-13 primary → stop.
+    private var sendButton: some View {
+        Button {
+            if busy {
+                Task { await sidecar.stopChat() }
+            } else {
+                sendDraft()
+            }
+        } label: {
+            Image(systemName: busy ? "stop.fill" : "arrow.up")
+                .font(DesignTokens.fontBody.weight(.semibold))
+                .foregroundStyle(busy ? theme.onError
+                                 : canSend && !uploading ? theme.onPrimary
+                                           : theme.onSurfaceVariant.opacity(0.6))
+                .frame(width: canSend && !busy ? 40 : 34, height: 34)
+                .background(busy ? theme.error
+                            : canSend && !uploading ? theme.primary
+                                      : theme.surfaceContainerHighest)
+                .clipShape(RoundedRectangle(
+                    cornerRadius: canSend && !busy ? 13 : 17))
+        }
+        .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
+        .disabled(!busy && (!canSend || uploading))
+        .keyboardShortcut(.return, modifiers: .command)
+        .help(busy ? "停止生成" : uploading ? "附件上传中…" : "发送（⌘↩）")
+        .animation(DesignTokens.motion(DesignTokens.springFast,
+                                       reduceMotion: reduceMotion),
+                   value: canSend)
+        .animation(DesignTokens.motion(DesignTokens.springFast,
+                                       reduceMotion: reduceMotion),
+                   value: busy)
     }
 
     private func pickAttachments() {
@@ -702,8 +926,11 @@ struct ChatPanelView: View {
         panel.canChooseFiles = true
         panel.prompt = "添加"
         if panel.runModal() == .OK {
-            let paths = panel.urls.map { $0.path }.joined(separator: "\n")
-            draft = draft.isEmpty ? paths + "\n" : draft + "\n" + paths + "\n"
+            // Runtime cap: MESSAGE_MAX_RESOURCES (10) per message.
+            for url in panel.urls where !attachments.contains(url.path) {
+                if attachments.count >= 10 { break }
+                attachments.append(url.path)
+            }
             composerFocused = true
         }
     }
@@ -720,13 +947,41 @@ struct ChatPanelView: View {
 
     private var canSend: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.isEmpty
     }
 
     private func sendDraft() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        draft = ""
-        Task { await sidecar.send(text) }
+        guard canSend, !uploading else { return }
+        let paths = attachments
+        if paths.isEmpty {
+            draft = ""
+            Task { await sidecar.send(text) }
+            return
+        }
+        // Attachments upload first (resources:begin/append/complete);
+        // chat:send then carries the resource IDs. The draft and chips
+        // stay put until the send succeeds, so a failed upload loses
+        // nothing and can simply be retried.
+        uploading = true
+        uploadError = nil
+        Task {
+            do {
+                var resourceIDs: [String] = []
+                for path in paths {
+                    resourceIDs.append(try await sidecar.uploadAttachment(path: path))
+                }
+                if await sidecar.send(text, attachments: resourceIDs) {
+                    draft = ""
+                    attachments = []
+                } else {
+                    uploadError = "附件已上传，但发送失败：\(sidecar.lastError ?? "未知错误")。草稿已保留，可重试。"
+                }
+            } catch {
+                uploadError = "附件上传失败：\(error.localizedDescription)。草稿已保留，可重试。"
+            }
+            uploading = false
+        }
     }
 }
 
@@ -794,7 +1049,7 @@ struct MessageView: View {
                 .frame(maxWidth: .infinity)
         default:
             HStack(alignment: .top, spacing: 10) {
-                MascotPlaceholder(size: 28)
+                MascotImage(size: 28, showStatus: false)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 8) {
                     MarkdownText(text: message.text)
@@ -935,7 +1190,8 @@ struct PresenceCapsuleView: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 8) {
-                MascotPlaceholder(size: 26)
+                MascotImage(size: 26, activity: sidecar.chatState?.header.activity,
+                            showStatus: false)
                 Text(statusText)
                     .font(DesignTokens.fontLabel.weight(.medium))
                     .foregroundStyle(theme.onSurface)
@@ -961,28 +1217,37 @@ struct WorkstationView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @EnvironmentObject private var workStore: WorkSurfaceStore
     @Environment(\.rallyTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var onSettings: () -> Void
     @State private var newestFirst = true
     @State private var filter = "all"
 
     private var tasks: [TaskSummary] { sidecar.taskBoard?.tasks ?? [] }
 
+    /// Original six filters, real counts. Mapping per task.ts statuses:
+    /// attention = failed/blocked/interrupted/needs_answer/needs_gate/
+    /// pending_approval or a pending approval object; scheduled needs a
+    /// schedule field TaskSummary does not carry yet, so it counts 0
+    /// until Models gains one (schedules live on their own channel).
     private let filters: [(id: String, title: String)] = [
-        ("all", "全部"), ("attention", "待确认"), ("running", "运行中"),
-        ("done", "已完成"), ("failed", "失败"),
+        ("all", "全部"), ("scheduled", "定时"), ("running", "进行中"),
+        ("queued", "排队"), ("attention", "需处理"), ("done", "已完成"),
     ]
 
     private func matches(_ task: TaskSummary, _ id: String) -> Bool {
         switch id {
-        case "attention":
-            return task.needsApproval
-                || ["needs_gate", "needs_answer", "pending_approval", "blocked", "waiting"].contains(task.status)
+        case "scheduled":
+            return false
         case "running":
             return ["running", "working", "executing"].contains(task.status)
+        case "queued":
+            return ["queued", "pending"].contains(task.status)
+        case "attention":
+            return task.needsApproval
+                || ["failed", "blocked", "interrupted", "needs_answer",
+                    "needs_gate", "pending_approval"].contains(task.status)
         case "done":
-            return ["done", "completed", "succeeded"].contains(task.status)
-        case "failed":
-            return ["failed", "error", "cancelled", "interrupted"].contains(task.status)
+            return ["completed", "done", "succeeded"].contains(task.status)
         default:
             return true
         }
@@ -1029,7 +1294,7 @@ struct WorkstationView: View {
 
                     if visibleTasks.isEmpty {
                         VStack(spacing: DesignTokens.space3) {
-                            MascotPlaceholder(size: 64)
+                            MascotImage(size: 64, activity: sidecar.chatState?.header.activity)
                             Text(tasks.isEmpty ? "还没有任务" : "没有符合条件的任务")
                                 .font(DesignTokens.fontBody)
                                 .foregroundStyle(theme.onSurfaceVariant)
@@ -1045,7 +1310,7 @@ struct WorkstationView: View {
                         VStack(spacing: 10) {
                             ForEach(visibleTasks) { task in
                                 Button {
-                                    withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                                    withAnimation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion)) {
                                         workStore.openTask(task)
                                     }
                                 } label: {
@@ -1063,29 +1328,34 @@ struct WorkstationView: View {
         }
     }
 
-    /// Compact horizontal identity row (TRAE-style content-first top):
-    /// mascot + name + status line, edit button trailing.
+    /// Identity card, original form: centred 128 mascot + 36 name on
+    /// the aurora stage, glass edit button bottom-trailing. The
+    /// overview is a companion surface, not an info bar (P0 rollback
+    /// of the M1.6 compact row).
     private var businessCard: some View {
-        HStack(spacing: 14) {
-            MascotPlaceholder(size: 56)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(sidecar.identityState?["name"]?.stringValue ?? "Rally")
-                    .font(DesignTokens.fontTitle)
-                Text(identityStatus)
-                    .font(DesignTokens.fontCaption)
-                    .foregroundStyle(theme.onSurfaceVariant)
-            }
-            Spacer()
+        VStack(spacing: 6) {
+            MascotImage(size: 128, activity: sidecar.chatState?.header.activity)
+            Text(sidecar.identityState?["name"]?.stringValue ?? "Rally")
+                .font(DesignTokens.fontIdentityLarge)
+            Text(identityStatus)
+                .font(DesignTokens.fontCaptionPlus)
+                .foregroundStyle(theme.onSurfaceVariant)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 18)
+        .overlay(alignment: .bottomTrailing) {
             Button(action: onSettings) {
                 Image(systemName: "pencil")
                     .font(DesignTokens.fontCaption.weight(.medium))
                     .foregroundStyle(theme.onSurfaceVariant)
-                    .frame(width: 28, height: 28)
-                    .background(theme.surfaceContainerHigh.opacity(0.8))
+                    .frame(width: 32, height: 32)
+                    .background(.ultraThinMaterial)
                     .clipShape(Circle())
-                    .overlay(Circle().stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
+                    .overlay(Circle().stroke(theme.outlineVariant.opacity(0.5),
+                                             lineWidth: 1))
+                    .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
             .help("编辑身份")
         }
     }
@@ -1104,9 +1374,16 @@ struct WorkstationView: View {
         let count = tasks.filter { matches($0, id) }.count
         let selected = filter == id
         return Button {
-            filter = id
+            withAnimation(DesignTokens.motion(DesignTokens.springFast,
+                                              reduceMotion: reduceMotion)) {
+                filter = id
+            }
         } label: {
             HStack(spacing: 5) {
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                }
                 Text(title)
                     .font(DesignTokens.fontCaptionPlus)
                 Text("\(count)")
@@ -1120,7 +1397,7 @@ struct WorkstationView: View {
             .clipShape(Capsule())
             .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
     }
 }
 
@@ -1190,76 +1467,15 @@ struct TaskCardView: View {
         }
         .padding(14)
         .background(theme.surfaceContainerLowest.opacity(0.92))
-        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusInner))
+        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusCard))
         .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.radiusInner)
+            RoundedRectangle(cornerRadius: DesignTokens.radiusCard)
                 .stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1)
         )
     }
 }
 
-// MARK: - Mascot & critters
-
-/// Static placeholder for MochiMascotSvg (1,915 lines in the original);
-/// the animated mascot is ported in a later milestone. Do not present
-/// this as the finished mascot.
-struct MascotPlaceholder: View {
-    @Environment(\.rallyTheme) private var theme
-    let size: CGFloat
-
-    var body: some View {
-        ZStack {
-            // Ears
-            Circle()
-                .fill(theme.primaryContainer)
-                .frame(width: size * 0.34, height: size * 0.34)
-                .offset(x: -size * 0.3, y: -size * 0.34)
-            Circle()
-                .fill(theme.primaryContainer)
-                .frame(width: size * 0.34, height: size * 0.34)
-                .offset(x: size * 0.3, y: -size * 0.34)
-            // Face
-            Ellipse()
-                .fill(theme.primaryContainer)
-                .frame(width: size, height: size * 0.92)
-            Ellipse()
-                .fill(theme.surfaceContainerLowest)
-                .frame(width: size * 0.78, height: size * 0.68)
-                .offset(y: size * 0.06)
-            // Cheeks
-            Ellipse()
-                .fill(theme.tertiaryContainer.opacity(0.85))
-                .frame(width: size * 0.2, height: size * 0.12)
-                .offset(x: -size * 0.3, y: size * 0.14)
-            Ellipse()
-                .fill(theme.tertiaryContainer.opacity(0.85))
-                .frame(width: size * 0.2, height: size * 0.12)
-                .offset(x: size * 0.3, y: size * 0.14)
-            // Eyes
-            Circle()
-                .fill(theme.onPrimaryContainer)
-                .frame(width: size * 0.09, height: size * 0.11)
-                .offset(x: -size * 0.17, y: -size * 0.04)
-            Circle()
-                .fill(theme.onPrimaryContainer)
-                .frame(width: size * 0.09, height: size * 0.11)
-                .offset(x: size * 0.17, y: -size * 0.04)
-            // Mouth
-            Path { path in
-                path.addArc(
-                    center: CGPoint(x: size / 2, y: size * 0.5),
-                    radius: size * 0.13,
-                    startAngle: .degrees(25),
-                    endAngle: .degrees(155),
-                    clockwise: false)
-            }
-            .stroke(theme.onPrimaryContainer,
-                    style: StrokeStyle(lineWidth: max(1.5, size * 0.028), lineCap: .round))
-            .frame(width: size, height: size)
-        }
-        .frame(width: size, height: size)
-    }
-}
+// MARK: - Critters
 
 /// Per-task critter: deterministic hue from the task id, as in the
 /// original workstation cards.
@@ -1309,6 +1525,7 @@ struct CritterView: View {
 
 struct RoundIconButton: View {
     @Environment(\.rallyTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let systemName: String
     var help: String = ""
     var filled: Bool = false
@@ -1331,7 +1548,7 @@ struct RoundIconButton: View {
                 .overlay(Circle().stroke(theme.outlineVariant.opacity(0.45), lineWidth: 1))
                 .shadow(color: .black.opacity(0.10), radius: 4, y: 1)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
         .onHover { hovering = $0 }
         .help(help)
     }
@@ -1339,8 +1556,10 @@ struct RoundIconButton: View {
 
 struct IconButtonView: View {
     @Environment(\.rallyTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let systemName: String
     var help: String = ""
+    var enabled: Bool = true
     var action: () -> Void
     @State private var hovering = false
 
@@ -1348,12 +1567,13 @@ struct IconButtonView: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(DesignTokens.fontBody)
-                .foregroundStyle(theme.onSurfaceVariant)
+                .foregroundStyle(theme.onSurfaceVariant.opacity(enabled ? 1 : 0.35))
                 .frame(width: 30, height: 30)
-                .background(theme.surfaceContainerHighest.opacity(hovering ? 1 : 0))
+                .background(theme.surfaceContainerHighest.opacity(hovering && enabled ? 1 : 0))
                 .clipShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
+        .disabled(!enabled)
         .onHover { hovering = $0 }
         .help(help)
     }

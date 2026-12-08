@@ -1,10 +1,12 @@
 import SwiftUI
 
-// MARK: - Work surface registry (M1.7, spec §4.2)
+// MARK: - Work surface registry
 //
-// Tools register once; the top bar, overview tabs and task cards only
+// Tools register once; the capsule tab bar and task cards only
 // render/open registered tools, so a new tool needs no layout changes.
-// task tabs are multi-open (deduped by taskID); the rest are singletons.
+// Task tabs are multi-open (deduped by taskID); the rest are singletons.
+// The workstation overview is the permanent first capsule tab and is
+// represented by activeID == nil (it can never be closed).
 
 protocol WorkSurfaceTool {
     var id: String { get }
@@ -27,11 +29,11 @@ enum WorkSurfaceRegistry {
         WorkToolDescriptor(id: "task", title: "任务", icon: "checklist",
                            singleton: false, milestone: ""),
         WorkToolDescriptor(id: "connections", title: "连接", icon: "cable.connector",
-                           singleton: true, milestone: "M3"),
+                           singleton: true, milestone: ""),
         WorkToolDescriptor(id: "browser", title: "浏览器", icon: "globe",
-                           singleton: true, milestone: "M4"),
+                           singleton: true, milestone: ""),
         WorkToolDescriptor(id: "terminal", title: "终端", icon: "terminal",
-                           singleton: true, milestone: "M4"),
+                           singleton: true, milestone: ""),
     ]
 
     static func tool(_ id: String) -> WorkToolDescriptor? {
@@ -49,6 +51,7 @@ struct WorkTab: Codable, Identifiable, Equatable {
 @MainActor
 final class WorkSurfaceStore: ObservableObject {
     @Published private(set) var tabs: [WorkTab] = []
+    /// nil means the workstation overview capsule tab is active.
     @Published var activeID: String?
 
     private let tabsKey = "rally.workTabs"
@@ -59,19 +62,20 @@ final class WorkSurfaceStore: ObservableObject {
            let restored = try? JSONDecoder().decode([WorkTab].self, from: data) {
             tabs = restored.filter { WorkSurfaceRegistry.tool($0.toolID) != nil }
         }
-        activeID = UserDefaults.standard.string(forKey: activeKey)
-        if activeID == nil || !tabs.contains(where: { $0.id == activeID }) {
-            activeID = tabs.first?.id
-        }
+        let restoredActive = UserDefaults.standard.string(forKey: activeKey)
+        activeID = tabs.contains(where: { $0.id == restoredActive })
+            ? restoredActive : nil
     }
 
-    var isOpen: Bool { !tabs.isEmpty }
+    /// True while a tool/task tab (not the overview) is showing.
+    var isOpen: Bool { activeID != nil }
     var activeTab: WorkTab? { tabs.first { $0.id == activeID } }
 
     func open(toolID: String, taskID: String? = nil, title: String? = nil) {
         guard let tool = WorkSurfaceRegistry.tool(toolID) else { return }
         if let existing = tabs.first(where: {
-            $0.toolID == toolID && (tool.singleton || $0.taskID == taskID)
+            $0.toolID == toolID && $0.taskID == taskID
+                && (tool.singleton || taskID != nil)
         }) {
             activeID = existing.id
             persist()
@@ -86,6 +90,16 @@ final class WorkSurfaceStore: ObservableObject {
 
     func openTask(_ task: TaskSummary) {
         open(toolID: "task", taskID: task.id, title: task.title)
+    }
+
+    func showOverview() {
+        activeID = nil
+        persist()
+    }
+
+    func activate(_ id: String?) {
+        activeID = id
+        persist()
     }
 
     func close(_ id: String) {
@@ -104,80 +118,218 @@ final class WorkSurfaceStore: ObservableObject {
         if let data = try? JSONEncoder().encode(tabs) {
             UserDefaults.standard.set(data, forKey: tabsKey)
         }
-        UserDefaults.standard.set(activeID, forKey: activeKey)
+        if let activeID {
+            UserDefaults.standard.set(activeID, forKey: activeKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: activeKey)
+        }
     }
 }
 
-// MARK: - Tab container
+// MARK: - Capsule tab container (P0)
+//
+// Original form: a 64pt row holding one full-round capsule bar
+// (surface-container-high 92%); tabs are 30pt, the active background
+// is secondary-container sliding with matchedGeometryEffect + the
+// JELLY spring. First tab is the workstation (mascot + 工位, not
+// closable); "+" opens the launcher menu (tools + recent tasks).
+// All tab contents stay mounted (opacity/hit-testing toggled) so the
+// browser page and scroll positions survive tab switches, as in the
+// original keep-alive behaviour.
 
-struct WorkSurfaceView: View {
+struct WorkSurfaceView<Overview: View>: View {
     @EnvironmentObject private var store: WorkSurfaceStore
+    @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.rallyTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var capsuleNamespace
+    @ViewBuilder var overview: () -> Overview
+
+    private var recentTasks: [TaskSummary] {
+        Array((sidecar.taskBoard?.tasks ?? [])
+            .sorted { $0.updatedAt > $1.updatedAt }.prefix(3))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            tabBar
-            Divider().opacity(0.5)
-            if let tab = store.activeTab {
-                content(for: tab)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Spacer()
-            }
-        }
-    }
-
-    private var tabBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            capsuleBar
+            ZStack {
+                overview()
+                    .opacity(store.activeID == nil ? 1 : 0)
+                    .allowsHitTesting(store.activeID == nil)
+                    .accessibilityHidden(store.activeID != nil)
                 ForEach(store.tabs) { tab in
-                    tabChip(tab)
+                    content(for: tab)
+                        .opacity(tab.id == store.activeID ? 1 : 0)
+                        .allowsHitTesting(tab.id == store.activeID)
+                        .accessibilityHidden(tab.id != store.activeID)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(height: 44)
     }
 
-    private func tabChip(_ tab: WorkTab) -> some View {
+    private var capsuleBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                overviewTab
+                ForEach(store.tabs) { tab in
+                    toolTab(tab)
+                }
+                launcherMenu
+            }
+            .padding(4)
+            .background(theme.surfaceContainerHigh.opacity(0.92))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.35), lineWidth: 1))
+            .padding(.horizontal, 14)
+        }
+        .frame(height: DesignTokens.capsuleBarHeight)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var overviewTab: some View {
+        let active = store.activeID == nil
+        return Button {
+            withAnimation(DesignTokens.motion(DesignTokens.springJelly,
+                                              reduceMotion: reduceMotion)) {
+                store.showOverview()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                MascotImage(size: 20, showStatus: false)
+                Text("工位")
+                    .font(DesignTokens.fontLabel.weight(active ? .semibold : .regular))
+            }
+            .foregroundStyle(active ? theme.onSecondaryContainer
+                                    : theme.onSurfaceVariant)
+            .padding(.horizontal, 12)
+            .frame(height: DesignTokens.capsuleTabHeight)
+            .background {
+                if active {
+                    Capsule().fill(theme.secondaryContainer)
+                        .matchedGeometryEffect(id: "capsuleActive",
+                                               in: capsuleNamespace)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
+        .help("工位概览")
+    }
+
+    private func toolTab(_ tab: WorkTab) -> some View {
         let active = tab.id == store.activeID
         let tool = WorkSurfaceRegistry.tool(tab.toolID)
-        return HStack(spacing: 6) {
+        return HStack(spacing: 5) {
             Image(systemName: tool?.icon ?? "square.dashed")
                 .font(DesignTokens.fontCaption)
             Text(tab.title)
-                .font(DesignTokens.fontLabel)
+                .font(DesignTokens.fontLabel.weight(active ? .semibold : .regular))
                 .lineLimit(1)
-                .frame(maxWidth: 140)
+                .frame(maxWidth: 130)
             Button {
-                store.close(tab.id)
+                withAnimation(DesignTokens.motion(DesignTokens.springLayout,
+                                                  reduceMotion: reduceMotion)) {
+                    store.close(tab.id)
+                }
             } label: {
                 Image(systemName: "xmark")
-                    .font(DesignTokens.fontMicro.weight(.semibold))
+                    .font(.system(size: 9, weight: .bold))
                     .frame(width: 16, height: 16)
+                    .background(theme.onSurfaceVariant.opacity(active ? 0.16 : 0.10))
+                    .clipShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
             .help("关闭 tab")
         }
-        .foregroundStyle(active ? theme.onSecondaryContainer : theme.onSurfaceVariant)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(active ? theme.secondaryContainer : theme.surfaceContainerHigh.opacity(0.8))
-        .clipShape(Capsule())
-        .onTapGesture { store.activeID = tab.id }
+        .foregroundStyle(active ? theme.onSecondaryContainer
+                                : theme.onSurfaceVariant)
+        .padding(.leading, 12)
+        .padding(.trailing, 7)
+        .frame(height: DesignTokens.capsuleTabHeight)
+        .background {
+            if active {
+                Capsule().fill(theme.secondaryContainer)
+                    .matchedGeometryEffect(id: "capsuleActive",
+                                           in: capsuleNamespace)
+            }
+        }
+        .contentShape(Capsule())
+        .onTapGesture {
+            withAnimation(DesignTokens.motion(DesignTokens.springJelly,
+                                              reduceMotion: reduceMotion)) {
+                store.activate(tab.id)
+            }
+        }
+        .help(tab.title)
+    }
+
+    private var launcherMenu: some View {
+        Menu {
+            ForEach(WorkSurfaceRegistry.tools.filter { $0.id != "task" }) { tool in
+                Button {
+                    withAnimation(DesignTokens.motion(DesignTokens.springLayout,
+                                                      reduceMotion: reduceMotion)) {
+                        store.open(toolID: tool.id)
+                    }
+                } label: {
+                    Label(tool.title, systemImage: tool.icon)
+                }
+            }
+            if !recentTasks.isEmpty {
+                Divider()
+                Section("最近任务") {
+                    ForEach(recentTasks) { task in
+                        Button {
+                            withAnimation(DesignTokens.motion(
+                                DesignTokens.springLayout,
+                                reduceMotion: reduceMotion)) {
+                                store.openTask(task)
+                            }
+                        } label: {
+                            Label(task.title, systemImage: "checklist")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(DesignTokens.fontLabel.weight(.semibold))
+                .foregroundStyle(theme.onSurfaceVariant)
+                .frame(width: DesignTokens.capsuleTabHeight,
+                       height: DesignTokens.capsuleTabHeight)
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("打开连接、浏览器、终端或最近任务")
     }
 
     @ViewBuilder
     private func content(for tab: WorkTab) -> some View {
-        if tab.toolID == "task", let taskID = tab.taskID {
-            TaskDetailView(taskID: taskID)
-        } else if let tool = WorkSurfaceRegistry.tool(tab.toolID) {
-            PlaceholderToolView(tool: tool)
-        } else {
-            PlaceholderToolView(tool: WorkToolDescriptor(
-                id: tab.toolID, title: tab.title, icon: "square.dashed",
-                singleton: true, milestone: ""))
+        switch tab.toolID {
+        case "task":
+            if let taskID = tab.taskID {
+                TaskDetailView(taskID: taskID)
+            } else {
+                PlaceholderToolView(tool: WorkSurfaceRegistry.tool("task")!)
+            }
+        case "connections":
+            ConnectionsView()
+        case "browser":
+            BrowserView()
+        case "terminal":
+            // Tab id is the terminal session id (stable across tab
+            // switches, unique per tab); a task-scoped terminal tab
+            // carries its taskID so the shell opens in the task cwd.
+            TerminalView(sidecar: sidecar, id: tab.id, taskId: tab.taskID)
+        default:
+            PlaceholderToolView(tool: WorkSurfaceRegistry.tool(tab.toolID)
+                ?? WorkToolDescriptor(id: tab.toolID, title: tab.title,
+                                      icon: "square.dashed",
+                                      singleton: true, milestone: ""))
         }
     }
 }
@@ -209,6 +361,7 @@ struct PlaceholderToolView: View {
 
 struct TaskDetailView: View {
     @EnvironmentObject private var sidecar: SidecarManager
+    @EnvironmentObject private var workStore: WorkSurfaceStore
     @Environment(\.rallyTheme) private var theme
     let taskID: String
     @State private var detail: TaskSummary?
@@ -334,6 +487,12 @@ struct TaskDetailView: View {
                 Task { detail = await sidecar.taskDetail(task.id) }
             }
             .buttonStyle(.bordered)
+            Button("在终端打开") {
+                workStore.open(toolID: "terminal", taskID: task.id,
+                               title: "终端 \(task.id)")
+            }
+            .buttonStyle(.bordered)
+            .help("在任务工作目录打开终端")
         }
     }
 
@@ -374,56 +533,3 @@ struct TaskDetailView: View {
     }
 }
 
-// MARK: - Overview floating card
-
-/// Shown over the conversation surface's top-right while the work surface
-/// is open; tapping it closes the work surface and returns to overview.
-struct OverviewFloatingCard: View {
-    @EnvironmentObject private var sidecar: SidecarManager
-    @EnvironmentObject private var store: WorkSurfaceStore
-    @Environment(\.rallyTheme) private var theme
-
-    private var tasks: [TaskSummary] { sidecar.taskBoard?.tasks ?? [] }
-    private var pending: Int { tasks.filter { $0.needsApproval }.count }
-    private var running: Int {
-        tasks.filter { $0.status == "running" }.count
-    }
-
-    var body: some View {
-        Button {
-            withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
-                store.closeAll()
-            }
-        } label: {
-            HStack(spacing: 8) {
-                MascotPlaceholder(size: 26)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(sidecar.identityState?["name"]?.stringValue ?? "Rally")
-                        .font(DesignTokens.fontLabel.weight(.medium))
-                        .foregroundStyle(theme.onSurface)
-                    Text("任务 \(tasks.count) · 执行中 \(running)")
-                        .font(DesignTokens.fontMicro)
-                        .foregroundStyle(theme.onSurfaceVariant)
-                }
-                if pending > 0 {
-                    Text("\(pending) 待确认")
-                        .font(DesignTokens.fontMicro.weight(.semibold))
-                        .foregroundStyle(theme.onWarnContainer)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(theme.warnContainer)
-                        .clipShape(Capsule())
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(theme.surfaceContainerHigh.opacity(0.95))
-            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusInner))
-            .overlay(RoundedRectangle(cornerRadius: DesignTokens.radiusInner)
-                .stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
-        }
-        .buttonStyle(.plain)
-        .help("回到工位概览")
-    }
-}
