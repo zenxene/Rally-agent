@@ -69,8 +69,8 @@ fi
 # (universal binaries containing it are fine). This catches wrong-arch native
 # pieces in cross-builds, which otherwise fail only on a real Mac.
 case "${RALLY_SWIFT_ARCH:-$(uname -m)}" in
-  arm64) WANT_ARCH=arm64 ;;
-  x86_64) WANT_ARCH=x86_64 ;;
+  arm64) WANT_ARCH=arm64; PREBUILD_ARCH=arm64 ;;
+  x86_64) WANT_ARCH=x86_64; PREBUILD_ARCH=x64 ;;
   *) WANT_ARCH="" ;;
 esac
 if [ -n "$WANT_ARCH" ]; then
@@ -79,7 +79,7 @@ if [ -n "$WANT_ARCH" ]; then
     # node-pty ships prebuilds for every platform; only the target-arch
     # darwin prebuild is ever loaded, the rest are inert payload.
     case "$file" in
-      */prebuilds/darwin-"$WANT_ARCH"/*) ;;
+      */prebuilds/darwin-"$PREBUILD_ARCH"/*) ;;
       */prebuilds/*) continue ;;
     esac
     if file "$file" | grep -q "Mach-O"; then
