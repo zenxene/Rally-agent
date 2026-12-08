@@ -4,6 +4,9 @@
 # Optional env:
 #   RALLY_SIDECAR_BUNDLE  directory containing node + server/ to embed
 #   RALLY_SIGN_IDENTITY   codesign identity; default ad-hoc ("-")
+#   RALLY_SWIFT_ARCH      arm64|x86_64 to cross-build (default: host arch).
+#                         Cross-built apps cannot run the smoke test on the
+#                         build machine; static arch checks below are the gate.
 set -euo pipefail
 # Resolve the output dir before cd so a relative path means what the caller
 # meant (repo-root relative in CI), not apps/macos-relative.
@@ -15,8 +18,12 @@ esac
 cd "$(dirname "$0")/.."
 APP="$OUT/Rally.app"
 
-swift build -c release
-BIN="$(swift build -c release --show-bin-path)/RallyMac"
+ARCH_ARGS=()
+if [ -n "${RALLY_SWIFT_ARCH:-}" ]; then
+  ARCH_ARGS=(--arch "$RALLY_SWIFT_ARCH")
+fi
+swift build -c release "${ARCH_ARGS[@]}"
+BIN="$(swift build -c release "${ARCH_ARGS[@]}" --show-bin-path)/RallyMac"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -57,5 +64,27 @@ codesign --verify --deep --strict "$APP"
 if [ -f "$APP/Contents/Resources/sidecar/node" ]; then
   codesign -d --entitlements :- "$APP/Contents/Resources/sidecar/node" 2>/dev/null | grep -q "allow-jit" \
     || { echo "sidecar node is missing allow-jit entitlement" >&2; exit 1; }
+fi
+# Static architecture gate: every Mach-O we ship must match the target arch
+# (universal binaries containing it are fine). This catches wrong-arch native
+# pieces in cross-builds, which otherwise fail only on a real Mac.
+case "${RALLY_SWIFT_ARCH:-$(uname -m)}" in
+  arm64) WANT_ARCH=arm64 ;;
+  x86_64) WANT_ARCH=x86_64 ;;
+  *) WANT_ARCH="" ;;
+esac
+if [ -n "$WANT_ARCH" ]; then
+  FAIL=0
+  while IFS= read -r -d '' file; do
+    if file "$file" | grep -q "Mach-O"; then
+      ARCHS="$(lipo -archs "$file" 2>/dev/null || true)"
+      case " $ARCHS " in
+        *" $WANT_ARCH "*) ;;
+        *) echo "wrong arch ($ARCHS, want $WANT_ARCH): $file" >&2; FAIL=1 ;;
+      esac
+    fi
+  done < <(find "$APP/Contents" -type f -print0)
+  [ "$FAIL" -eq 0 ] || { echo "architecture gate failed" >&2; exit 1; }
+  echo "Architecture gate passed: all Mach-O contain $WANT_ARCH"
 fi
 echo "Built $APP"
