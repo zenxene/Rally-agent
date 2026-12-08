@@ -19,7 +19,7 @@ struct RallyApp: App {
         WindowGroup("Rally") {
             ContentView()
                 .environmentObject(sidecar)
-                .frame(minWidth: 720, minHeight: 520)
+                .frame(minWidth: 980, minHeight: 600)
                 .task {
                     appDelegate.sidecar = sidecar
                     sidecar.start()
@@ -46,6 +46,63 @@ struct RallyApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var sidecar: SidecarManager?
+    private var observers: [NSObjectProtocol] = []
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Keep the traffic lights coaxial with the SwiftUI top bar for the
+        // window's whole life: resize, fullscreen, key/main and appearance
+        // changes all re-sync from DesignTokens.barHeight (single source).
+        let names: [NSNotification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didResizeNotification,
+            NSWindow.didEnterFullScreenNotification,
+            NSWindow.didExitFullScreenNotification,
+            NSApplication.didBecomeActiveNotification,
+        ]
+        for name in names {
+            let observer = NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] note in
+                Task { @MainActor in
+                    if let window = note.object as? NSWindow {
+                        self?.syncTrafficLights(window)
+                    } else {
+                        self?.syncAllWindows()
+                    }
+                }
+            }
+            observers.append(observer)
+        }
+        syncAllWindows()
+    }
+
+    private func syncAllWindows() {
+        for window in NSApp.windows { syncTrafficLights(window) }
+    }
+
+    /// Center the three standard window buttons on barCenterY. The button
+    /// superview (titlebar container) may be flipped; handle both. No
+    /// hard-coded y: everything derives from DesignTokens.barHeight.
+    private func syncTrafficLights(_ window: NSWindow) {
+        guard window.styleMask.contains(.titled) else { return }
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.styleMask.insert(.fullSizeContentView)
+        for type in [NSWindow.ButtonType.closeButton,
+                     .miniaturizeButton, .zoomButton] {
+            guard let button = window.standardWindowButton(type),
+                  let superview = button.superview else { continue }
+            var frame = button.frame
+            if superview.isFlipped {
+                frame.origin.y = DesignTokens.barCenterY - frame.height / 2
+            } else {
+                frame.origin.y = superview.bounds.height
+                    - DesignTokens.barCenterY - frame.height / 2
+            }
+            button.frame = frame
+        }
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         sidecar?.stop()
