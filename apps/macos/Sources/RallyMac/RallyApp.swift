@@ -65,8 +65,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let observer = NotificationCenter.default.addObserver(
                 forName: name, object: nil, queue: .main
             ) { [weak self] note in
+                // Neither Notification nor NSWindow is Sendable, and reading
+                // an NSWindow property here would break main-actor isolation.
+                // Only the object's identity (a pointer) crosses; the window
+                // is looked up again on the main actor.
+                let identity = note.object.map { ObjectIdentifier($0 as AnyObject) }
                 Task { @MainActor in
-                    if let window = note.object as? NSWindow {
+                    if let identity,
+                       let window = NSApp.windows.first(where: { ObjectIdentifier($0) == identity }) {
                         self?.syncTrafficLights(window)
                     } else {
                         self?.syncAllWindows()
@@ -218,51 +224,98 @@ enum Smoke {
             JSONValue.object(["channel": .string("app:info"), "args": .array([])])
         )
         let semaphore = DispatchSemaphore(value: 0)
-        var result: Result<JSONValue, Error> = .failure(failure("RPC 无响应"))
+        let result = ResultBox(.failure(failure("RPC 无响应")))
         URLSession.shared.dataTask(with: request) { data, response, error in
             defer { semaphore.signal() }
             if let error {
-                result = .failure(error)
+                result.set(.failure(error))
                 return
             }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200, let data,
                   let value = try? JSONDecoder().decode(JSONValue.self, from: data)
             else {
-                result = .failure(failure("RPC 状态 \(status)"))
+                result.set(.failure(failure("RPC 状态 \(status)")))
                 return
             }
-            result = .success(value)
+            result.set(.success(value))
         }.resume()
         guard semaphore.wait(timeout: .now() + 30) == .success else {
             throw failure("RPC 超时")
         }
-        let info = try result.get()
+        let info = try result.value.get()
         return info["version"]?.stringValue ?? "?"
+    }
+
+    /// The completion handler runs off the calling thread, so the result cannot
+    /// live in a captured local variable under Swift 6 strict concurrency. The
+    /// semaphore already orders the write before the read; the lock makes that
+    /// ordering explicit to the compiler.
+    private final class ResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Result<JSONValue, Error>
+
+        init(_ initial: Result<JSONValue, Error>) {
+            stored = initial
+        }
+
+        func set(_ newValue: Result<JSONValue, Error>) {
+            lock.lock()
+            defer { lock.unlock() }
+            stored = newValue
+        }
+
+        var value: Result<JSONValue, Error> {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
     }
 
     private static func readHandshake(from handle: FileHandle, process: Process) throws -> JSONValue {
         let semaphore = DispatchSemaphore(value: 0)
-        var buffer = Data()
-        var handshake: JSONValue?
+        let box = HandshakeBox()
         handle.readabilityHandler = { fileHandle in
             let data = fileHandle.availableData
-            if data.isEmpty {
-                semaphore.signal()
-                return
-            }
-            buffer.append(data)
-            if let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) {
-                let lineData = buffer.subdata(in: buffer.startIndex..<newline)
-                handshake = try? JSONDecoder().decode(JSONValue.self, from: lineData)
+            if data.isEmpty || box.append(data) {
                 semaphore.signal()
             }
         }
         defer { handle.readabilityHandler = nil }
-        guard semaphore.wait(timeout: .now() + 90) == .success, let handshake else {
+        guard semaphore.wait(timeout: .now() + 90) == .success, let handshake = box.handshake else {
             throw failure(process.isRunning ? "握手超时" : "sidecar 启动失败（status \(process.terminationStatus)）")
         }
         return handshake
+    }
+
+    /// The readability handler runs on its own queue, so the bytes it reads
+    /// cannot live in captured local variables: that is a data race the
+    /// compiler rejects under Swift 6 strict concurrency (the old code only
+    /// compiled because Package.swift pins the Swift 5 language mode). One
+    /// lock covers both the buffer and the decoded value, and the semaphore
+    /// still hands the result back to the waiting caller.
+    private final class HandshakeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer = Data()
+        private var decoded: JSONValue?
+
+        /// Appends a chunk and decodes once a newline completes the line.
+        /// Returns true when a full line was consumed, so the caller signals.
+        func append(_ chunk: Data) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            buffer.append(chunk)
+            guard let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) else { return false }
+            let lineData = buffer.subdata(in: buffer.startIndex..<newline)
+            decoded = try? JSONDecoder().decode(JSONValue.self, from: lineData)
+            return true
+        }
+
+        var handshake: JSONValue? {
+            lock.lock()
+            defer { lock.unlock() }
+            return decoded
+        }
     }
 
     private static func randomBase64URL(_ count: Int) throws -> String {
