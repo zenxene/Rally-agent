@@ -4,6 +4,9 @@
 # Optional env:
 #   RALLY_SIDECAR_BUNDLE  directory containing node + server/ to embed
 #   RALLY_SIGN_IDENTITY   codesign identity; default ad-hoc ("-")
+#   RALLY_SWIFT_ARCH      arm64|x86_64 to cross-build (default: host arch).
+#                         Cross-built apps cannot run the smoke test on the
+#                         build machine; static arch checks below are the gate.
 set -euo pipefail
 # Resolve the output dir before cd so a relative path means what the caller
 # meant (repo-root relative in CI), not apps/macos-relative.
@@ -15,13 +18,22 @@ esac
 cd "$(dirname "$0")/.."
 APP="$OUT/Rally.app"
 
-swift build -c release
-BIN="$(swift build -c release --show-bin-path)/RallyMac"
+# macOS stock bash 3.2 treats empty arrays as unbound under set -u, so
+# branch explicitly instead of expanding a possibly-empty array.
+if [ -n "${RALLY_SWIFT_ARCH:-}" ]; then
+  swift build -c release --arch "$RALLY_SWIFT_ARCH"
+  BIN="$(swift build -c release --arch "$RALLY_SWIFT_ARCH" --show-bin-path)/RallyMac"
+else
+  swift build -c release
+  BIN="$(swift build -c release --show-bin-path)/RallyMac"
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/RallyMac"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+# Mascot artwork (copy of src/renderer/src/assets/rally-mark.png);
+# MascotImage.swift loads it from the bundle Resources. Unconditional:
 
 # App icon from the shared 1024px master.
 if [ -f ../../build/icon.png ] && command -v iconutil >/dev/null; then
@@ -58,4 +70,31 @@ if [ -f "$APP/Contents/Resources/sidecar/node" ]; then
   codesign -d --entitlements :- "$APP/Contents/Resources/sidecar/node" 2>/dev/null | grep -q "allow-jit" \
     || { echo "sidecar node is missing allow-jit entitlement" >&2; exit 1; }
 fi
+# Static architecture gate: the binaries we actually execute must match the
+# target arch (universal containing it is fine). node_modules carries inert
+# other-platform payload, so the gate scopes to the app binary, the sidecar
+# node, and node-pty's target-arch prebuild. This catches wrong-arch pieces
+# in cross-builds, which otherwise fail only on a real Mac.
+case "${RALLY_SWIFT_ARCH:-$(uname -m)}" in
+  arm64) WANT_ARCH=arm64; PREBUILD_ARCH=arm64 ;;
+  x86_64) WANT_ARCH=x86_64; PREBUILD_ARCH=x64 ;;
+  *) WANT_ARCH="" ;;
+esac
+if [ -n "$WANT_ARCH" ]; then
+  FAIL=0
+  for file in "$APP/Contents/MacOS/RallyMac" \
+              "$APP/Contents/Resources/sidecar/node" \
+              "$APP/Contents/Resources/sidecar/node_modules/node-pty/prebuilds/darwin-$PREBUILD_ARCH/pty.node" \
+              "$APP/Contents/Resources/sidecar/node_modules/node-pty/prebuilds/darwin-$PREBUILD_ARCH/spawn-helper"; do
+    [ -f "$file" ] || continue
+    ARCHS="$(lipo -archs "$file" 2>/dev/null || true)"
+    case " $ARCHS " in
+      *" $WANT_ARCH "*) ;;
+      *) echo "wrong arch ($ARCHS, want $WANT_ARCH): $file" >&2; FAIL=1 ;;
+    esac
+  done
+  [ "$FAIL" -eq 0 ] || { echo "architecture gate failed" >&2; exit 1; }
+  echo "Architecture gate passed: executed binaries contain $WANT_ARCH"
+fi
 echo "Built $APP"
+

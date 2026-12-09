@@ -1,6 +1,16 @@
 import Foundation
 import Security
 
+enum SidecarError: LocalizedError {
+    case notRunning
+
+    var errorDescription: String? {
+        switch self {
+        case .notRunning: return "sidecar 尚未就绪"
+        }
+    }
+}
+
 /// Owns the Node sidecar process: launch with a per-launch token, read the
 /// stdout handshake, keep the event stream flowing, restart on crash with
 /// backoff, and make sure nothing is left running when the app quits.
@@ -19,7 +29,18 @@ final class SidecarManager: ObservableObject {
     @Published private(set) var workspaceState: JSONValue?
     @Published private(set) var identityState: JSONValue?
     @Published private(set) var recentEvents: [String] = []
+    @Published private(set) var chatState: ChatState?
+    @Published private(set) var taskBoard: TaskBoard?
+    /// History conversations from the sidecar-only `sessions:list` channel
+    /// (read-only derivation of chat_reset boundaries + retained history).
+    /// Empty until the first successful refresh; switching to a past
+    /// conversation is not supported by the runtime (see refreshSessions).
+    @Published private(set) var sessions: [SessionSummary] = []
     @Published private(set) var lastError: String?
+
+    /// Extra event subscribers (terminal, services, …) keyed by token.
+    /// Handlers run on the main actor, in subscription order per channel.
+    private var eventSubscribers: [UUID: (channel: String, handler: (JSONValue) -> Void)] = [:]
 
     private var process: Process?
     private var stdinPipe: Pipe?
@@ -72,6 +93,195 @@ final class SidecarManager: ObservableObject {
             appInfo = try await client.rpc("app:info")
             workspaceState = try await client.rpc("workspace:state")
             identityState = try await client.rpc("identity:state")
+            chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            taskBoard = try await client.rpc("tasks:state").decoded(TaskBoard.self)
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+        await refreshSessions()
+    }
+
+    /// Generic RPC passthrough for channels without a typed wrapper yet
+    /// (connections, terminal, models, …). Channel names and argument
+    /// shapes are the shared contract in src/shared/ipc.ts; the sidecar
+    /// rejects unknown channels. Throws SidecarError.notRunning before the
+    /// handshake completes or after a crash, so callers can distinguish
+    /// "not ready" from a channel-level failure.
+    func rpc(_ channel: String, _ args: [JSONValue] = []) async throws -> JSONValue {
+        guard let client else { throw SidecarError.notRunning }
+        return try await client.rpc(channel, args: args)
+    }
+
+    /// Subscribe to one event channel (e.g. "terminal:event",
+    /// "services:event"). Returns a token for unsubscribe(_:). Events are
+    /// also still applied to the typed state above; subscribing does not
+    /// consume them. Note the sidecar keeps only a bounded event buffer,
+    /// so a subscriber that is not yet registered can miss events.
+    @discardableResult
+    func subscribe(channel: String, handler: @escaping (JSONValue) -> Void) -> UUID {
+        let token = UUID()
+        eventSubscribers[token] = (channel, handler)
+        return token
+    }
+
+    func unsubscribe(_ token: UUID) {
+        eventSubscribers[token] = nil
+    }
+
+    /// Pull the history-conversation list (`sessions:list`, sidecar-only).
+    /// Failure is non-fatal: an older sidecar without the channel leaves
+    /// the previous list in place instead of breaking refresh().
+    /// There is no switch-to-past-conversation channel in the runtime —
+    /// the main agent owns exactly one live conversation and past ones
+    /// are retained history only — so this list is display/search data,
+    /// not a switcher, until the runtime grows that operation.
+    func refreshSessions() async {
+        guard let client else { return }
+        if let value = try? await client.rpc("sessions:list"),
+           let decoded = value.decoded([SessionSummary].self) {
+            sessions = decoded
+        }
+    }
+
+    /// Send a chat message. `attachments` are resource IDs previously
+    /// uploaded through the resources channels (chat:send's second
+    /// argument is string[] of IDs in ipc.ts, not file paths); empty
+    /// text with attachments is a valid send, matching the runtime.
+    /// Returns false (with lastError set) when the send did not go
+    /// through, so the composer can keep the draft instead of clearing it.
+    @discardableResult
+    func send(_ text: String, attachments: [String] = []) async -> Bool {
+        guard let client,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        else { return false }
+        do {
+            var args: [JSONValue] = [.string(text)]
+            if !attachments.isEmpty {
+                args.append(.array(attachments.map { .string($0) }))
+            }
+            _ = try await client.rpc("chat:send", args: args)
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Upload one local file through resources:begin/append/complete and
+    /// return the resource ID for chat:send attachments. Chunks are
+    /// 512 KiB of base64 because the sidecar RPC body is capped at
+    /// 1 MiB (cloud/http.ts readBody); the store itself allows 1 MiB
+    /// binary chunks over Electron IPC. A failed upload is cancelled
+    /// best-effort so it does not count against the pending limit.
+    func uploadAttachment(path: String) async throws -> String {
+        guard let client else { throw SidecarError.notRunning }
+        let url = URL(fileURLWithPath: path)
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        let begin = try await client.rpc("resources:begin", args: [
+            .object(["name": .string(url.lastPathComponent),
+                     "size": .number(Double(size))]),
+        ])
+        guard let uploadID = begin["id"]?.stringValue else {
+            throw NSError(domain: "RallyMac", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "上传初始化失败：sidecar 未返回上传编号",
+            ])
+        }
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var offset: Int64 = 0
+            while offset < size {
+                guard let chunk = try handle.read(upToCount: 512 * 1024),
+                      !chunk.isEmpty else {
+                    throw NSError(domain: "RallyMac", code: 5, userInfo: [
+                        NSLocalizedDescriptionKey: "读取附件失败：\(url.lastPathComponent)",
+                    ])
+                }
+                _ = try await client.rpc("resources:append", args: [
+                    .string(uploadID),
+                    .number(Double(offset)),
+                    .string(chunk.base64EncodedString()),
+                ])
+                offset += Int64(chunk.count)
+            }
+            let resource = try await client.rpc(
+                "resources:complete", args: [.string(uploadID)])
+            guard let resourceID = resource["id"]?.stringValue else {
+                throw NSError(domain: "RallyMac", code: 6, userInfo: [
+                    NSLocalizedDescriptionKey: "上传完成但未返回资源编号",
+                ])
+            }
+            return resourceID
+        } catch {
+            _ = try? await client.rpc("resources:cancel", args: [.string(uploadID)])
+            throw error
+        }
+    }
+
+    func stopChat() async {
+        guard let client else { return }
+        _ = try? await client.rpc("chat:abort")
+    }
+
+    /// New conversation (chat:newConversation, no args). Refresh after so
+    /// the UI reflects the cleared state even if the event is missed.
+    func newConversation() async {
+        guard let client else { return }
+        do {
+            _ = try await client.rpc("chat:newConversation")
+            chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            lastError = nil
+            await refreshSessions()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Compact context without clearing (chat:reset, no args).
+    func compactChat() async {
+        guard let client else { return }
+        do {
+            _ = try await client.rpc("chat:reset")
+            chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func taskDetail(_ taskId: String) async -> TaskSummary? {
+        guard let client else { return nil }
+        return (try? await client.rpc("tasks:detail", args: [.string(taskId)]))?.decoded(TaskSummary.self)
+    }
+
+    func approveTask(_ taskId: String) async {
+        await taskAction("tasks:approve", taskId)
+    }
+
+    func cancelTask(_ taskId: String) async {
+        await taskAction("tasks:cancel", taskId)
+    }
+
+    private func taskAction(_ channel: String, _ taskId: String) async {
+        guard let client else { return }
+        do {
+            let board = try await client.rpc(channel, args: [.string(taskId)])
+            if let decoded = board.decoded(TaskBoard.self) { taskBoard = decoded }
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func updateIdentityName(_ name: String) async {
+        guard let client else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            identityState = try await client.rpc(
+                "identity:update", args: [.object(["name": .string(trimmed)])])
             lastError = nil
         } catch {
             lastError = error.localizedDescription
@@ -238,12 +448,68 @@ final class SidecarManager: ObservableObject {
     }
 
     private func apply(_ event: RallyEvent) {
-        note("#\(event.seq) \(event.channel)")
+        // Terminal output arrives as many data chunks; logging each one
+        // would flush every other event out of recentEvents.
+        let isTerminalData = event.channel == "terminal:event"
+            && event.data["type"]?.stringValue == "data"
+        if !isTerminalData {
+            note("#\(event.seq) \(event.channel)")
+        }
+        for subscriber in eventSubscribers.values where subscriber.channel == event.channel {
+            subscriber.handler(event.data)
+        }
         switch event.channel {
         case "workspace:event":
             workspaceState = event.data
         case "identity:changed":
             identityState = event.data
+        case "chat:event":
+            applyChat(event.data)
+        case "task:event":
+            applyTask(event.data)
+        default:
+            break
+        }
+    }
+
+    private func applyChat(_ data: JSONValue) {
+        switch data["type"]?.stringValue {
+        case "snapshot":
+            if let state = data["state"]?.decoded(ChatState.self) { chatState = state }
+        case "message":
+            guard let line = data["message"]?.decoded(ChatLine.self), var state = chatState else { return }
+            var messages = state.messages
+            if let index = messages.firstIndex(where: { $0.id == line.id }) {
+                messages[index] = line
+            } else {
+                messages.append(line)
+            }
+            chatState = ChatState(messages: messages, header: state.header, busy: state.busy, model: state.model, notice: state.notice, conversation: state.conversation)
+            _ = state
+        case "busy":
+            guard let state = chatState, case .bool(let busy)? = data["busy"] else { return }
+            chatState = ChatState(messages: state.messages, header: state.header, busy: busy, model: state.model, notice: state.notice, conversation: state.conversation)
+        case "header":
+            guard let state = chatState, let header = data["header"]?.decoded(ChatHeader.self) else { return }
+            chatState = ChatState(messages: state.messages, header: header, busy: state.busy, model: state.model, notice: state.notice, conversation: state.conversation)
+        default:
+            break
+        }
+    }
+
+    private func applyTask(_ data: JSONValue) {
+        switch data["type"]?.stringValue {
+        case "snapshot", "deleted":
+            if let board = data["board"]?.decoded(TaskBoard.self) { taskBoard = board }
+        case "task":
+            guard let task = data["task"]?.decoded(TaskSummary.self), let board = taskBoard else { return }
+            var tasks = board.tasks
+            if let index = tasks.firstIndex(where: { $0.id == task.id }) {
+                tasks[index] = task
+            } else {
+                tasks.append(task)
+            }
+            taskBoard = TaskBoard(tasks: tasks, active: board.active, limit: board.limit, autoApprove: board.autoApprove)
         default:
             break
         }

@@ -18,8 +18,22 @@ jobs:
         include:
           - runner: macos-15
             arch: arm64
+            node_arch: arm64
+            swift_arch: arm64
+            cross: false
           - runner: macos-15-intel
             arch: x64
+            node_arch: x64
+            swift_arch: x86_64
+            cross: false
+          # Cross-build arm64 on the Intel pool: the macos-15 arm64 pool
+          # cancels queued jobs under capacity pressure. Static arch gate in
+          # build-app.sh replaces the smoke test (Intel cannot run arm64).
+          - runner: macos-15-intel
+            arch: arm64-cross
+            node_arch: arm64
+            swift_arch: arm64
+            cross: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -32,15 +46,35 @@ jobs:
         run: npm run build:server
       - name: Assemble sidecar bundle
         run: |
+          # Ship runtime deps only. Without this, devDependencies' darwin-x64
+          # platform binaries (biome, rolldown, oxide, typescript, lightningcss,
+          # ata-validator) are copied into the bundle and the cross-built arm64
+          # app fails build-app.sh's architecture gate on the Intel runner.
+          npm prune --omit=dev --ignore-scripts
           mkdir -p sidecar-bundle
-          cp "$(which node)" sidecar-bundle/node
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            curl -fsSL "https://nodejs.org/dist/v24.11.1/node-v24.11.1-darwin-arm64.tar.gz" -o /tmp/node.tar.gz
+            tar -xzf /tmp/node.tar.gz -C /tmp
+            cp /tmp/node-v24.11.1-darwin-arm64/bin/node sidecar-bundle/node
+          else
+            cp "$(which node)" sidecar-bundle/node
+          fi
           cp -R out/server sidecar-bundle/server
           cp -RL node_modules sidecar-bundle/node_modules
           cp -R skills sidecar-bundle/skills
+          # Prune native prebuilds for other platforms/arches so the static
+          # architecture gate sees only what this bundle can load.
+          rm -rf sidecar-bundle/node_modules/node-pty/prebuilds/win32-*
+          if [ "${{ matrix.node_arch }}" = "arm64" ]; then
+            rm -rf sidecar-bundle/node_modules/node-pty/prebuilds/darwin-x64
+          else
+            rm -rf sidecar-bundle/node_modules/node-pty/prebuilds/darwin-arm64
+          fi
           ls sidecar-bundle/server/src/main/sidecar.ts
       - name: Build Rally.app
         env:
           RALLY_SIDECAR_BUNDLE: ${{ github.workspace }}/sidecar-bundle
+          RALLY_SWIFT_ARCH: ${{ matrix.swift_arch }}
         run: bash apps/macos/scripts/build-app.sh apps/macos/dist
       - name: Verify architecture
         run: |
@@ -48,6 +82,7 @@ jobs:
           file apps/macos/dist/Rally.app/Contents/Resources/sidecar/node
           codesign --verify --deep --strict apps/macos/dist/Rally.app
       - name: Smoke test sidecar handshake
+        if: matrix.cross != true
         run: |
           export HOME="$(mktemp -d)"
           RALLY_SMOKE=1 apps/macos/dist/Rally.app/Contents/MacOS/RallyMac | tee smoke.log
