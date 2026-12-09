@@ -278,7 +278,7 @@ final class TerminalViewModel: ObservableObject {
     private static func isCompleteEscape(_ tail: String) -> Bool {
         // CSI ends with a byte in @...~; OSC ends with BEL or ESC \.
         if tail.hasPrefix("\u{1B}[") {
-            return tail.dropFirst(2).contains { ("@"..."~").contains($0) }
+            return tail.dropFirst(2).contains { (Character("@")...Character("~")).contains($0) }
         }
         if tail.hasPrefix("\u{1B}]") {
             return tail.contains("\u{07}") || tail.contains("\u{1B}\\")
@@ -304,7 +304,7 @@ final class TerminalViewModel: ObservableObject {
                 switch text[next] {
                 case "[":  // CSI: parameter/intermediate bytes, then final @...~
                     var cursor = text.index(after: next)
-                    while cursor < text.endIndex, !("@..."~").contains(text[cursor]) {
+                    while cursor < text.endIndex, !(Character("@")...Character("~")).contains(text[cursor]) {
                         cursor = text.index(after: cursor)
                     }
                     index = cursor < text.endIndex ? text.index(after: cursor) : cursor
