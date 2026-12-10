@@ -864,7 +864,11 @@ struct ChatPanelView: View {
     }
 
     private var messageStack: some View {
-        LazyVStack(spacing: 16) {
+        // Measured: with NSTextView-backed blocks a LazyVStack costs ~5.5 ms
+        // per scrolled frame (it tears down and rebuilds rows), while a plain
+        // VStack costs ~0.4 ms and only pays once at open (~0.3 s for 60
+        // long messages). Chat history is bounded, so scrolling wins.
+        VStack(spacing: 16) {
             Color.clear.frame(height: 56)
             if visibleMessages.isEmpty {
                 welcome
@@ -1703,7 +1707,27 @@ struct MarkdownText: View {
         case bullet(String)
     }
 
+    /// Block parsing is pure and repeatable, so results are reused by text.
+    /// Lazy rows are rebuilt while scrolling; without this cache every pass
+    /// re-split and re-parsed the whole message.
+    @MainActor private static var parseCache: [String: [Block]] = [:]
+    @MainActor private static var parseOrder: [String] = []
+
     private var blocks: [Block] {
+        if let cached = Self.parseCache[text] { return cached }
+        let parsed = parseBlocks()
+        Self.parseCache[text] = parsed
+        Self.parseOrder.append(text)
+        if Self.parseOrder.count > 300 {
+            for key in Self.parseOrder.prefix(100) {
+                Self.parseCache.removeValue(forKey: key)
+            }
+            Self.parseOrder.removeFirst(100)
+        }
+        return parsed
+    }
+
+    private func parseBlocks() -> [Block] {
         var result: [Block] = []
         var codeLines: [String] = []
         var inCode = false

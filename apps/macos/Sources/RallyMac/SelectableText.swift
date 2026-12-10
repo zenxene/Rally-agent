@@ -45,10 +45,16 @@ struct SelectableText: NSViewRepresentable {
 
     func updateNSView(_ view: NSTextView, context: Context) {
         context.coordinator.onSelectionChange = onSelectionChange
-        let value = attributedString()
-        if view.textStorage?.string != value.string {
+        let value = context.coordinator.attributed(for: styleKey) { attributedString() }
+        if view.textStorage?.isEqual(to: value) != true {
             view.textStorage?.setAttributedString(value)
         }
+    }
+
+    /// Identity of the rendered text plus its typography. Changing any of
+    /// these invalidates the coordinator's measurement cache.
+    private var styleKey: String {
+        "\(text)|\(font.fontName)|\(font.pointSize)|\(color.description)|\(lineSpacing)|\(parseInlineMarkdown)"
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextView, context: Context) -> CGSize? {
@@ -56,21 +62,30 @@ struct SelectableText: NSViewRepresentable {
               let container = nsView.textContainer,
               let layout = nsView.layoutManager
         else { return nil }
+        // Scrolling asks for the size repeatedly; without this cache every
+        // pass re-ran ensureLayout on the whole block, which is what made
+        // the message list stutter on long histories.
+        if let cached = context.coordinator.measuredSize(for: width) { return cached }
+        let attributed = context.coordinator.attributed(for: styleKey) { attributedString() }
         guard hugContent else {
             container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
             layout.ensureLayout(for: container)
-            return CGSize(width: width, height: ceil(layout.usedRect(for: container).height))
+            let size = CGSize(width: width, height: ceil(layout.usedRect(for: container).height))
+            context.coordinator.store(size: size, for: width)
+            return size
         }
         // Measure the natural single-line width from the string itself; the
         // layout manager keeps using the previous wrap width until told to
         // reflow, which made a hug measurement equal to the offered width.
-        let natural = attributedString().boundingRect(
+        let natural = attributed.boundingRect(
             with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading])
         let finalWidth = min(width, max(ceil(natural.width) + 1, 40))
         container.containerSize = NSSize(width: finalWidth, height: .greatestFiniteMagnitude)
         layout.ensureLayout(for: container)
-        return CGSize(width: finalWidth, height: ceil(layout.usedRect(for: container).height))
+        let size = CGSize(width: finalWidth, height: ceil(layout.usedRect(for: container).height))
+        context.coordinator.store(size: size, for: width)
+        return size
     }
 
     private func attributedString() -> NSAttributedString {
@@ -111,9 +126,35 @@ struct SelectableText: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var onSelectionChange: (String?, CGRect?) -> Void
+        private var styleKey = ""
+        private var cachedAttributed: NSAttributedString?
+        private var measured: [CGFloat: CGSize] = [:]
 
         init(_ onSelectionChange: @escaping (String?, CGRect?) -> Void) {
             self.onSelectionChange = onSelectionChange
+        }
+
+        /// Reuses the parsed rich text until the content or typography
+        /// changes; rebuilding it on every layout pass was pure waste.
+        func attributed(for key: String,
+                        build: () -> NSAttributedString) -> NSAttributedString {
+            if key != styleKey {
+                styleKey = key
+                cachedAttributed = nil
+                measured.removeAll()
+            }
+            if let cachedAttributed { return cachedAttributed }
+            let value = build()
+            cachedAttributed = value
+            return value
+        }
+
+        func measuredSize(for width: CGFloat) -> CGSize? {
+            measured[width]
+        }
+
+        func store(size: CGSize, for width: CGFloat) {
+            measured[width] = size
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
