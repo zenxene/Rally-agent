@@ -705,18 +705,10 @@ struct QuotePill: Identifiable, Equatable {
 
 // MARK: - Chat panel
 
-/// Composer measurement keys: the inner width, and how tall the draft is
-/// when laid out at that full width. Using full width (not the current
-/// layout's narrower text column) is what keeps the two composer states
-/// from flipping back and forth at a wrap boundary.
-private struct ComposerWidthKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
-private struct ComposerDraftHeightKey: PreferenceKey {
+/// Height of the composer's text field in its current layout. The field
+/// reports it directly, so the stacked layout triggers on real wrapping
+/// instead of an estimate measured at another width.
+private struct ComposerFieldHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = nextValue()
@@ -738,7 +730,6 @@ struct ChatPanelView: View {
     /// width. A one-line draft keeps the original single-row shape, so
     /// nothing moves up before the text needs the room.
     @State private var composerExpanded = false
-    @State private var composerWidth: CGFloat = 0
     /// True while the reader sits at the newest message. Streaming text
     /// only auto-scrolls in that state; scrolling up to read history
     /// stops the follow until the reader returns to the bottom.
@@ -983,6 +974,7 @@ struct ChatPanelView: View {
                 HStack(alignment: .center, spacing: 8) {
                     composerToolsMenu
                     composerField
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     sendButton
                 }
             }
@@ -1000,38 +992,21 @@ struct ChatPanelView: View {
         )
         .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
         .frame(maxWidth: .infinity)
-        // Measure the draft at the composer's full width, independent of the
-        // current layout, so the two states cannot oscillate on wrap.
-        .background {
-            GeometryReader { proxy in
-                Color.clear.preference(key: ComposerWidthKey.self, value: proxy.size.width)
-            }
-        }
-        .overlay(alignment: .topLeading) {
-            Text(draft.isEmpty ? " " : draft)
-                .font(DesignTokens.fontBodyPlus)
-                .frame(width: max(composerWidth - 20, 120), alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .opacity(0)
-                .allowsHitTesting(false)
-                .background {
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: ComposerDraftHeightKey.self, value: proxy.size.height)
-                    }
-                }
-        }
-        .onPreferenceChange(ComposerWidthKey.self) { width in
-            composerWidth = width
-        }
-        .onPreferenceChange(ComposerDraftHeightKey.self) { height in
-            guard composerWidth > 0 else { return }
-            let expanded = height > 26
-            if expanded != composerExpanded { composerExpanded = expanded }
+        .onPreferenceChange(ComposerFieldHeightKey.self) { height in
+            // The single-row layout wraps inside its narrow column; once it
+            // grows past one line, latch the stacked layout. Only an empty
+            // draft resets it, so a wrap boundary cannot make the two states
+            // flip back and forth.
+            if !composerExpanded, height > 36 { composerExpanded = true }
         }
         .animation(DesignTokens.motion(DesignTokens.springLayout,
                                        reduceMotion: reduceMotion),
                    value: attachments)
         .onAppear { composerFocused = true }
+        .onChange(of: draft.isEmpty) { _, isEmpty in
+            if isEmpty { composerExpanded = false }
+            DispatchQueue.main.async { composerFocused = true }
+        }
         .onChange(of: composerExpanded) { _, _ in
             // The two states are separate view trees, so the field is
             // rebuilt; put the caret back so typing continues seamlessly.
@@ -1040,7 +1015,8 @@ struct ChatPanelView: View {
     }
 
     /// One definition shared by both composer states. The text keeps the
-    /// original typography and multi-line growth.
+    /// original typography and multi-line growth; its own height drives the
+    /// switch to the stacked layout.
     private var composerField: some View {
         TextField("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…", text: $draft, axis: .vertical)
             .textFieldStyle(.plain)
@@ -1049,6 +1025,12 @@ struct ChatPanelView: View {
             .focused($composerFocused)
             .padding(.vertical, 6)
             .frame(minHeight: 30, alignment: .leading)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: ComposerFieldHeightKey.self,
+                                           value: proxy.size.height)
+                }
+            }
     }
 
     /// A single "+" carries everything the composer can attach: files, a
