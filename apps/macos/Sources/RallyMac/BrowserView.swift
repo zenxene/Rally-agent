@@ -120,10 +120,7 @@ struct BrowserView: View {
             .frame(height: 30)
             .background(theme.surfaceContainerHigh.opacity(0.92))
             .clipShape(Capsule())
-            .overlay(Capsule().stroke(
-                addressFocused ? theme.primary.opacity(0.6)
-                               : theme.outlineVariant.opacity(0.4),
-                lineWidth: 1))
+            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
             navButton("arrow.up.forward.app", help: "在默认浏览器打开",
                       enabled: model.currentURL != nil) {
                 model.openExternally()

@@ -183,8 +183,12 @@ struct WorkSurfaceView<Overview: View>: View {
             .clipShape(Capsule())
             .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.35), lineWidth: 1))
             .padding(.horizontal, 14)
+            // Fill the header band so the capsule centres vertically in it;
+            // a horizontal ScrollView otherwise pins its content to the top,
+            // which left these tabs a few points above the chat capsule.
+            .frame(height: DesignTokens.panelHeaderHeight)
         }
-        .frame(height: DesignTokens.capsuleBarHeight)
+        .frame(height: DesignTokens.panelHeaderHeight)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -365,9 +369,14 @@ struct TaskDetailView: View {
     @Environment(\.rallyTheme) private var theme
     let taskID: String
     @State private var detail: TaskSummary?
+    @State private var actionError: String?
 
+    /// The live board wins over the snapshot loaded on open. Using the
+    /// snapshot first meant every later change (cancel, approval, finish)
+    /// kept rendering the stale copy, so actions looked like they did
+    /// nothing even when the runtime had applied them.
     private var task: TaskSummary? {
-        detail ?? sidecar.taskBoard?.tasks.first { $0.id == taskID }
+        sidecar.taskBoard?.tasks.first { $0.id == taskID } ?? detail
     }
 
     var body: some View {
@@ -410,6 +419,13 @@ struct TaskDetailView: View {
                         }
                     }
                     actions(task)
+                    if let actionError {
+                        Text(actionError)
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(theme.error)
+                            .lineSpacing(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 } else {
                     VStack(spacing: DesignTokens.space3) {
                         ProgressView()
@@ -467,7 +483,9 @@ struct TaskDetailView: View {
             if task.needsApproval {
                 Button("批准执行") {
                     Task {
+                        actionError = nil
                         await sidecar.approveTask(task.id)
+                        if let error = sidecar.lastError { actionError = error }
                         detail = await sidecar.taskDetail(task.id)
                     }
                 }
@@ -477,7 +495,9 @@ struct TaskDetailView: View {
                 .contains(task.status) {
                 Button("取消任务", role: .destructive) {
                     Task {
+                        actionError = nil
                         await sidecar.cancelTask(task.id)
+                        if let error = sidecar.lastError { actionError = error }
                         detail = await sidecar.taskDetail(task.id)
                     }
                 }

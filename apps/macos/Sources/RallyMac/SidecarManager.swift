@@ -28,7 +28,6 @@ final class SidecarManager: ObservableObject {
     @Published private(set) var appInfo: JSONValue?
     @Published private(set) var workspaceState: JSONValue?
     @Published private(set) var identityState: JSONValue?
-    @Published private(set) var recentEvents: [String] = []
     @Published private(set) var chatState: ChatState?
     @Published private(set) var taskBoard: TaskBoard?
     /// History conversations from the sidecar-only `sessions:list` channel
@@ -36,6 +35,9 @@ final class SidecarManager: ObservableObject {
     /// Empty until the first successful refresh; switching to a past
     /// conversation is not supported by the runtime (see refreshSessions).
     @Published private(set) var sessions: [SessionSummary] = []
+    /// `models:state` subset the picker needs: available models plus the
+    /// active selection. Provider secrets stay in the runtime.
+    @Published private(set) var modelsState: ModelsState?
     @Published private(set) var lastError: String?
 
     /// Extra event subscribers (terminal, services, …) keyed by token.
@@ -50,6 +52,11 @@ final class SidecarManager: ObservableObject {
     private var restartAttempt = 0
     private var shuttingDown = false
     private var stdoutBuffer = Data()
+    /// The runtime emits one `chat:event` per streamed token. Publishing each
+    /// one re-lays out the whole window (every EnvironmentObject consumer), so
+    /// chat state is coalesced to at most one publication per frame instead.
+    private var pendingChatState: ChatState?
+    private var chatFlushTask: Task<Void, Never>?
 
     var isRunning: Bool {
         if case .running = phase { return true }
@@ -94,7 +101,9 @@ final class SidecarManager: ObservableObject {
             workspaceState = try await client.rpc("workspace:state")
             identityState = try await client.rpc("identity:state")
             chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            pendingChatState = nil
             taskBoard = try await client.rpc("tasks:state").decoded(TaskBoard.self)
+            modelsState = try await client.rpc("models:state").decoded(ModelsState.self)
             lastError = nil
         } catch {
             lastError = error.localizedDescription
@@ -141,6 +150,41 @@ final class SidecarManager: ObservableObject {
         if let value = try? await client.rpc("sessions:list"),
            let decoded = value.decoded([SessionSummary].self) {
             sessions = decoded
+        }
+    }
+
+    /// Switch the live conversation's model (`models:select`, argument
+    /// shape is SelectModelInput in src/shared/models.ts). The channel
+    /// returns the refreshed ChatState, so the top-bar label and the chat
+    /// state update without another round trip; the picker list is then
+    /// re-fetched so the active checkmark follows. Returns false with
+    /// lastError set when the runtime rejects the selection.
+    @discardableResult
+    func selectModel(provider: String, model: String, thinkingLevel: String?) async -> Bool {
+        var payload: [String: JSONValue] = [
+            "provider": .string(provider),
+            "model": .string(model),
+        ]
+        if let thinkingLevel { payload["thinkingLevel"] = .string(thinkingLevel) }
+        do {
+            let value = try await rpc("models:select", [.object(payload)])
+            if let state = value.decoded(ChatState.self) { chatState = state }
+            await refreshModels()
+            lastError = nil
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Re-read `models:state`; best effort like refreshSessions, so an
+    /// older runtime without the channel leaves the previous list in place.
+    func refreshModels() async {
+        guard let client else { return }
+        if let value = try? await client.rpc("models:state"),
+           let decoded = value.decoded(ModelsState.self) {
+            modelsState = decoded
         }
     }
 
@@ -232,6 +276,7 @@ final class SidecarManager: ObservableObject {
         do {
             _ = try await client.rpc("chat:newConversation")
             chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            pendingChatState = nil
             lastError = nil
             await refreshSessions()
         } catch {
@@ -245,6 +290,7 @@ final class SidecarManager: ObservableObject {
         do {
             _ = try await client.rpc("chat:reset")
             chatState = try await client.rpc("chat:state").decoded(ChatState.self)
+            pendingChatState = nil
             lastError = nil
         } catch {
             lastError = error.localizedDescription
@@ -347,10 +393,10 @@ final class SidecarManager: ObservableObject {
             guard !data.isEmpty else { return }
             Task { @MainActor in self?.consumeStdout(data, token: token) }
         }
-        stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        stderr.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor in self?.note("sidecar: \(text.trimmingCharacters(in: .whitespacesAndNewlines))") }
+            Task { @MainActor in print("[sidecar] \(text.trimmingCharacters(in: .whitespacesAndNewlines))") }
         }
         process.terminationHandler = { [weak self] finished in
             Task { @MainActor in self?.handleTermination(status: finished.terminationStatus) }
@@ -384,11 +430,11 @@ final class SidecarManager: ObservableObject {
                     baseURL: URL(string: "http://127.0.0.1:\(Int(port))")!,
                     token: token
                 )
-                note("sidecar 已就绪，端口 \(Int(port))，pid \(Int(pid))")
+                print("[sidecar] ready on port \(Int(port)), pid \(Int(pid))")
                 startEventLoop()
                 Task { await refresh() }
             } else {
-                note(line)
+                print("[sidecar] \(line)")
             }
         }
     }
@@ -402,7 +448,7 @@ final class SidecarManager: ObservableObject {
             phase = .stopped
             return
         }
-        note("sidecar 已退出（status \(status)），准备重启")
+        print("[sidecar] exited (status \(status)), restarting")
         scheduleRestart()
     }
 
@@ -440,7 +486,7 @@ final class SidecarManager: ObservableObject {
                     }
                 } catch {
                     if Task.isCancelled { return }
-                    self?.note("事件流中断：\(error.localizedDescription)")
+                    print("[sidecar] event stream interrupted: \(error.localizedDescription)")
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
             }
@@ -448,13 +494,6 @@ final class SidecarManager: ObservableObject {
     }
 
     private func apply(_ event: RallyEvent) {
-        // Terminal output arrives as many data chunks; logging each one
-        // would flush every other event out of recentEvents.
-        let isTerminalData = event.channel == "terminal:event"
-            && event.data["type"]?.stringValue == "data"
-        if !isTerminalData {
-            note("#\(event.seq) \(event.channel)")
-        }
         for subscriber in eventSubscribers.values where subscriber.channel == event.channel {
             subscriber.handler(event.data)
         }
@@ -473,27 +512,44 @@ final class SidecarManager: ObservableObject {
     }
 
     private func applyChat(_ data: JSONValue) {
+        // Compute on top of the not-yet-published state so coalescing can
+        // never drop a token that arrived between two frames.
+        let base = pendingChatState ?? chatState
         switch data["type"]?.stringValue {
         case "snapshot":
-            if let state = data["state"]?.decoded(ChatState.self) { chatState = state }
+            if let state = data["state"]?.decoded(ChatState.self) { queueChat(state) }
         case "message":
-            guard let line = data["message"]?.decoded(ChatLine.self), var state = chatState else { return }
+            guard let line = data["message"]?.decoded(ChatLine.self), let state = base else { return }
             var messages = state.messages
             if let index = messages.firstIndex(where: { $0.id == line.id }) {
                 messages[index] = line
             } else {
                 messages.append(line)
             }
-            chatState = ChatState(messages: messages, header: state.header, busy: state.busy, model: state.model, notice: state.notice, conversation: state.conversation)
-            _ = state
+            queueChat(ChatState(messages: messages, header: state.header, busy: state.busy, model: state.model, notice: state.notice, conversation: state.conversation))
         case "busy":
-            guard let state = chatState, case .bool(let busy)? = data["busy"] else { return }
-            chatState = ChatState(messages: state.messages, header: state.header, busy: busy, model: state.model, notice: state.notice, conversation: state.conversation)
+            guard let state = base, case .bool(let busy)? = data["busy"] else { return }
+            queueChat(ChatState(messages: state.messages, header: state.header, busy: busy, model: state.model, notice: state.notice, conversation: state.conversation))
         case "header":
-            guard let state = chatState, let header = data["header"]?.decoded(ChatHeader.self) else { return }
-            chatState = ChatState(messages: state.messages, header: header, busy: state.busy, model: state.model, notice: state.notice, conversation: state.conversation)
+            guard let state = base, let header = data["header"]?.decoded(ChatHeader.self) else { return }
+            queueChat(ChatState(messages: state.messages, header: header, busy: state.busy, model: state.model, notice: state.notice, conversation: state.conversation))
         default:
             break
+        }
+    }
+
+    /// Publish chat state at most once per frame; further events merge into
+    /// the pending value until the flush runs.
+    private func queueChat(_ state: ChatState) {
+        pendingChatState = state
+        guard chatFlushTask == nil else { return }
+        chatFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.chatFlushTask = nil
+            guard let pending = self.pendingChatState else { return }
+            self.pendingChatState = nil
+            if self.chatState != pending { self.chatState = pending }
         }
     }
 
@@ -512,13 +568,6 @@ final class SidecarManager: ObservableObject {
             taskBoard = TaskBoard(tasks: tasks, active: board.active, limit: board.limit, autoApprove: board.autoApprove)
         default:
             break
-        }
-    }
-
-    private func note(_ line: String) {
-        recentEvents.append(line)
-        if recentEvents.count > 100 {
-            recentEvents.removeFirst(recentEvents.count - 100)
         }
     }
 

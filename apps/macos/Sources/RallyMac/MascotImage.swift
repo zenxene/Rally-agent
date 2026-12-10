@@ -25,6 +25,9 @@ struct MascotImage: View {
     /// Ring + status dot. Turn off where the surrounding UI already
     /// shows status (e.g. inside PresenceCapsule) or at hero size.
     var showStatus: Bool = true
+    /// Continuous breathing. Off for per-message avatars: one
+    /// repeatForever animation per row keeps the render loop busy forever.
+    var animated: Bool = true
 
     @State private var pulsing = false
 
@@ -118,7 +121,7 @@ struct MascotImage: View {
 
     private func restartPulse() {
         pulsing = false
-        guard !reduceMotion, let pulse else { return }
+        guard animated, !reduceMotion, let pulse else { return }
         withAnimation(.easeInOut(duration: pulse.duration).repeatForever(autoreverses: true)) {
             pulsing = true
         }

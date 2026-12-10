@@ -45,10 +45,8 @@ struct ContentView: View {
         // instead of being pushed below it (the M1.6 screenshot bug).
         VStack(spacing: 0) {
             TitleBarView(leftCollapsed: $leftCollapsed, rightOpen: $rightOpen,
-                         onSearch: { showSearch = true },
                          onNewConversation: newConversation,
-                         onCompact: { Task { await sidecar.compactChat() } },
-                         onSettings: { showSettings = true })
+                         onCompact: { Task { await sidecar.compactChat() } })
             HStack(spacing: 0) {
                 LeftNavView(collapsed: leftCollapsed,
                             seedPreset: $seedPreset, themeMode: $themeMode,
@@ -64,6 +62,7 @@ struct ContentView: View {
                 GeometryReader { geo in
                     HStack(spacing: 0) {
                         ChatPanelView(highlightedID: $highlightedID,
+                                      onSearch: { showSearch = true },
                                       onOpenOverview: {
                                           withAnimation(DesignTokens.motion(
                                               DesignTokens.springPanel,
@@ -91,9 +90,14 @@ struct ContentView: View {
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
+                    // Same 4pt gap on all four sides: the cards read as one
+                    // inset group instead of touching the window top while
+                    // sitting 4pt off the other three edges.
+                    // Original spacing: the cards keep the same 4pt inset on
+                    // all four sides, below the top bar row.
                     .padding(.horizontal, DesignTokens.panelInset)
-                    .padding(.bottom, DesignTokens.panelInset)
                     .padding(.top, DesignTokens.panelInset)
+                    .padding(.bottom, DesignTokens.panelInset)
                 }
             }
         }
@@ -208,18 +212,18 @@ let seedPresets: [(id: String, name: String, hex: String)] = [
 
 /// Single-row top bar, full window width, height DesignTokens.barHeight.
 /// Traffic lights occupy the leading 78pt (synced in AppDelegate); the
-/// left-nav collapse button sits immediately right of them, then search /
-/// new / compact / settings; the trailing end keeps only the right-panel
-/// toggle — tool entries live in the capsule tab bar (P0, as original).
+/// left-nav collapse button sits immediately right of them, then new /
+/// compact; the trailing end keeps only the right-panel toggle. Search
+/// lives in the chat card's own toolbar, settings in the left nav bottom
+/// (the top-bar duplicates were removed on request).
 struct TitleBarView: View {
     @Environment(\.rallyTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject private var sidecar: SidecarManager
     @Binding var leftCollapsed: Bool
     @Binding var rightOpen: Bool
-    var onSearch: () -> Void
     var onNewConversation: () -> Void
     var onCompact: () -> Void
-    var onSettings: () -> Void
 
     var body: some View {
         HStack(spacing: 6) {
@@ -233,18 +237,13 @@ struct TitleBarView: View {
                     leftCollapsed.toggle()
                 }
             }
-            RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)", size: 28) {
-                onSearch()
-            }
             RoundIconButton(systemName: "square.and.pencil", help: "新建对话 (⌘N)", size: 28) {
                 onNewConversation()
             }
             RoundIconButton(systemName: "wand.and.stars", help: "整理上下文", size: 28) {
                 onCompact()
             }
-            RoundIconButton(systemName: "gearshape", help: "设置 (⌘,)", size: 28) {
-                onSettings()
-            }
+            modelMenu
             Spacer()
             RoundIconButton(systemName: "sidebar.right",
                             help: rightOpen ? "收起右侧栏 (⌥⌘B)" : "打开右侧栏 (⌥⌘B)",
@@ -255,6 +254,89 @@ struct TitleBarView: View {
         .padding(.trailing, DesignTokens.space3)
         .frame(height: DesignTokens.barHeight)
         .background(theme.surfaceContainer)
+        .onAppear { rebuildModelGroups() }
+        .onChange(of: sidecar.modelsState) { _, _ in rebuildModelGroups() }
+    }
+
+    /// Provider-grouped picker content. Rebuilt only when models:state
+    /// changes; computing it inside body ran a 1.7k-model grouping pass on
+    /// every streamed token, which is one of the window-freeze sources.
+    private struct ModelGroup: Identifiable {
+        let name: String
+        let models: [ModelSummary]
+        var id: String { name }
+    }
+
+    @State private var modelGroups: [ModelGroup] = []
+
+    private func rebuildModelGroups() {
+        let models = sidecar.modelsState?.available ?? []
+        var order: [String] = []
+        var buckets: [String: [ModelSummary]] = [:]
+        for model in models {
+            if buckets[model.providerName] == nil {
+                order.append(model.providerName)
+                buckets[model.providerName] = []
+            }
+            buckets[model.providerName]?.append(model)
+        }
+        modelGroups = order.map { ModelGroup(name: $0, models: buckets[$0] ?? []) }
+    }
+
+    /// Model picker: the top bar's one high-frequency control. Groups the
+    /// runtime-validated models by provider name; the active choice is
+    /// check-marked and switching goes through models:select, whose reply
+    /// already carries the refreshed chat state.
+    private var modelMenu: some View {
+        let active = sidecar.modelsState?.active
+        let current = sidecar.modelsState?.available.first {
+            $0.provider == active?.provider && $0.id == active?.model
+        }?.name ?? active?.model ?? sidecar.chatState?.model ?? "模型"
+        return Menu {
+            if modelGroups.isEmpty {
+                Text("连接后显示可用模型")
+            } else {
+                ForEach(modelGroups) { group in
+                    Section(group.name) {
+                        ForEach(group.models) { model in
+                            Button {
+                                Task {
+                                    await sidecar.selectModel(
+                                        provider: model.provider,
+                                        model: model.id,
+                                        thinkingLevel: active?.thinkingLevel)
+                                }
+                            } label: {
+                                Label(model.name,
+                                      systemImage: model.provider == active?.provider
+                                          && model.id == active?.model ? "checkmark" : "circle")
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "cpu")
+                    .font(DesignTokens.fontCaption)
+                Text(current)
+                    .font(DesignTokens.fontLabel.weight(.medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: 150, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(theme.onSurfaceVariant)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(theme.surfaceContainerHigh.opacity(0.92))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.45), lineWidth: 1))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("切换模型")
     }
 }
 
@@ -427,6 +509,9 @@ struct LeftNavView: View {
             }
             .buttonStyle(.plain)
             .help("新建对话")
+            // Same header row height as the chat capsule and workstation
+            // tabs, so the three in-card toolbars share one horizontal line.
+            .frame(height: DesignTokens.panelHeaderHeight)
 
             Button(action: onSearch) {
                 HStack(spacing: DesignTokens.space2) {
@@ -497,6 +582,8 @@ struct LeftNavView: View {
                 onSettings()
             }
         }
+        // Centre the 32pt first button in the shared 48pt header row.
+        .padding(.top, (DesignTokens.panelHeaderHeight - 32) / 2)
         .padding(.bottom, DesignTokens.space3)
     }
 
@@ -609,21 +696,61 @@ struct LeftNavView: View {
     }
 }
 
+/// A quoted excerpt attached to the next message. It renders as a removable
+/// pill in the composer instead of pasting raw text into the input field.
+struct QuotePill: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+}
+
 // MARK: - Chat panel
+
+/// Composer measurement keys: the inner width, and how tall the draft is
+/// when laid out at that full width. Using full width (not the current
+/// layout's narrower text column) is what keeps the two composer states
+/// from flipping back and forth at a wrap boundary.
+private struct ComposerWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+private struct ComposerDraftHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
 
 struct ChatPanelView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.rallyTheme) private var theme
     @Binding var highlightedID: String?
+    var onSearch: () -> Void
     var onOpenOverview: () -> Void
     @State private var draft = ""
     @State private var attachments: [String] = []
+    @State private var quotePills: [QuotePill] = []
     @State private var uploading = false
     @State private var uploadError: String?
+    /// The composer only stacks once the draft actually wraps at full
+    /// width. A one-line draft keeps the original single-row shape, so
+    /// nothing moves up before the text needs the room.
+    @State private var composerExpanded = false
+    @State private var composerWidth: CGFloat = 0
+    /// True while the reader sits at the newest message. Streaming text
+    /// only auto-scrolls in that state; scrolling up to read history
+    /// stops the follow until the reader returns to the bottom.
+    @State private var followBottom = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var composerFocused: Bool
 
     private var messages: [ChatLine] { sidecar.chatState?.messages ?? [] }
+    /// Lines with drawable content. The runtime emits assistant turns that
+    /// carry no prose and no renderable block between tool rounds; filtering
+    /// them here keeps their spacing out of the list entirely.
+    private var visibleMessages: [ChatLine] { messages.filter(\.hasDisplayableContent) }
     private var busy: Bool { sidecar.chatState?.busy ?? false }
 
     var body: some View {
@@ -668,16 +795,25 @@ struct ChatPanelView: View {
         }
     }
 
-    // Frosted header: PresenceCapsule only. New/search/settings live in
-    // the top bar; duplicating them here was removed per real-Mac review.
+    // Frosted header: search on the leading edge, presence capsule centred.
+    // Search moved here from the window top bar; the capsule stays the
+    // visual anchor of the chat card.
     private var header: some View {
-        HStack {
-            Spacer()
-            PresenceCapsuleView { onOpenOverview() }
-            Spacer()
+        ZStack {
+            HStack {
+                Spacer()
+                PresenceCapsuleView { onOpenOverview() }
+                Spacer()
+            }
+            HStack {
+                RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)", size: 28) {
+                    onSearch()
+                }
+                Spacer()
+            }
         }
         .padding(.horizontal, 16)
-        .frame(height: 48)
+        .frame(height: DesignTokens.panelHeaderHeight)
         .background {
             ZStack {
                 Rectangle().fill(.ultraThinMaterial)
@@ -700,26 +836,19 @@ struct ChatPanelView: View {
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 16) {
-                    Color.clear.frame(height: 56)
-                    if messages.isEmpty {
-                        welcome
-                    }
-                    ForEach(messages) { message in
-                        MessageView(message: message,
-                                    highlighted: message.id == highlightedID)
-                            .id(message.id)
-                    }
-                    Color.clear.frame(height: 8)
-                }
-                .frame(maxWidth: DesignTokens.contentMaxWidth)
-                .padding(.horizontal, 24)
-                .frame(maxWidth: .infinity)
+                messageStack
+            }
+            .onAppear {
+                // Open at the newest message. The pin observer seeds itself
+                // from the geometry right after this scroll lands.
+                DispatchQueue.main.async { scrollToBottom(proxy, force: true) }
             }
             .onChange(of: messages.count) { _, _ in
                 scrollToBottom(proxy)
             }
-            .onChange(of: messages.last?.text) { _, _ in
+            .onChange(of: messages.last) { _, _ in
+                // Text, blocks and tool status all live on this line, so a
+                // single equality check covers every streaming update.
                 scrollToBottom(proxy)
             }
             .onChange(of: highlightedID) { _, newValue in
@@ -728,15 +857,49 @@ struct ChatPanelView: View {
                         proxy.scrollTo(newValue, anchor: .center)
                     }
                 } else {
-                    scrollToBottom(proxy)
+                    scrollToBottom(proxy, force: true)
                 }
             }
         }
     }
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        guard let last = messages.last else { return }
-        withAnimation(.easeOut(duration: 0.25)) {
+    private var messageStack: some View {
+        LazyVStack(spacing: 16) {
+            Color.clear.frame(height: 56)
+            if visibleMessages.isEmpty {
+                welcome
+            }
+            ForEach(visibleMessages) { message in
+                MessageView(message: message,
+                            highlighted: message.id == highlightedID,
+                            onQuote: insertQuote,
+                            onPrompt: sendPrompt)
+                    .equatable()
+                    .id(message.id)
+            }
+            Color.clear.frame(height: 8)
+        }
+        .frame(maxWidth: DesignTokens.contentMaxWidth)
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity)
+        // Real geometry, not view visibility: the clip view reports the
+        // reader's position, so growing content never flips the pin and
+        // streaming never competes with a manual scroll.
+        .background(BottomPinObserver { pinned in
+            followBottom = pinned
+        })
+    }
+
+    /// Follow the stream only when the reader already sits at the bottom.
+    /// Streaming growth snaps without animation: a queued 0.25s animation on
+    /// every token is exactly what used to fight the scroll and jitter.
+    private func scrollToBottom(_ proxy: ScrollViewProxy, force: Bool = false) {
+        guard force || followBottom, let last = visibleMessages.last else { return }
+        if force {
+            withAnimation(.easeOut(duration: 0.25)) {
+                proxy.scrollTo(last.id, anchor: .bottom)
+            }
+        } else {
             proxy.scrollTo(last.id, anchor: .bottom)
         }
     }
@@ -777,7 +940,7 @@ struct ChatPanelView: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             if !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -787,22 +950,37 @@ struct ChatPanelView: View {
                     }
                 }
             }
-            HStack(alignment: .bottom, spacing: 6) {
-                IconButtonView(systemName: "paperclip", help: "添加附件") {
-                    pickAttachments()
+            if !quotePills.isEmpty {
+                // Quoted excerpts live here as pills; raw text never enters
+                // the field. Sending turns them into markdown block quotes.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quotePills) { pill in
+                            quotePillView(pill)
+                        }
+                    }
                 }
-                mentionMenu
-                IconButtonView(systemName: "text.quote", help: "引用上一条回复",
-                               enabled: messages.contains { $0.role == "assistant" }) {
-                    quoteLastReply()
+            }
+            if composerExpanded {
+                // Only once the draft wraps at full width: text owns the
+                // full row and the buttons move below it.
+                VStack(alignment: .leading, spacing: 6) {
+                    composerField
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(alignment: .center, spacing: 6) {
+                        composerToolsMenu
+                        Spacer(minLength: 8)
+                        sendButton
+                    }
                 }
-                TextField("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…", text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(DesignTokens.fontBodyPlus)
-                    .lineLimit(1...6)
-                    .focused($composerFocused)
-                    .padding(.vertical, 7)
-                sendButton
+            } else {
+                // Resting and one-line state: the original single row with
+                // everything on one centre line, so the + never drifts.
+                HStack(alignment: .center, spacing: 8) {
+                    composerToolsMenu
+                    composerField
+                    sendButton
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -811,26 +989,81 @@ struct ChatPanelView: View {
         .background(theme.surfaceContainerHigh.opacity(0.94))
         .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusComposer))
         .overlay(
+            // Neutral outline at every state: input fields must never grow a
+            // focus-coloured border (NO-UI-02).
             RoundedRectangle(cornerRadius: DesignTokens.radiusComposer)
-                .stroke(composerFocused ? theme.primary.opacity(0.55)
-                                        : theme.outlineVariant.opacity(0.6),
-                        lineWidth: 1)
+                .stroke(theme.outlineVariant.opacity(0.6), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
         .frame(maxWidth: .infinity)
+        // Measure the draft at the composer's full width, independent of the
+        // current layout, so the two states cannot oscillate on wrap.
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: ComposerWidthKey.self, value: proxy.size.width)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            Text(draft.isEmpty ? " " : draft)
+                .font(DesignTokens.fontBodyPlus)
+                .frame(width: max(composerWidth - 20, 120), alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: ComposerDraftHeightKey.self, value: proxy.size.height)
+                    }
+                }
+        }
+        .onPreferenceChange(ComposerWidthKey.self) { width in
+            composerWidth = width
+        }
+        .onPreferenceChange(ComposerDraftHeightKey.self) { height in
+            guard composerWidth > 0 else { return }
+            let expanded = height > 26
+            if expanded != composerExpanded { composerExpanded = expanded }
+        }
         .animation(DesignTokens.motion(DesignTokens.springLayout,
                                        reduceMotion: reduceMotion),
                    value: attachments)
         .onAppear { composerFocused = true }
+        .onChange(of: composerExpanded) { _, _ in
+            // The two states are separate view trees, so the field is
+            // rebuilt; put the caret back so typing continues seamlessly.
+            DispatchQueue.main.async { composerFocused = true }
+        }
     }
 
-    /// @ task reference: inserts "@taskId " into the draft, matching the
-    /// original composer mention behaviour.
-    private var mentionMenu: some View {
+    /// One definition shared by both composer states. The text keeps the
+    /// original typography and multi-line growth.
+    private var composerField: some View {
+        TextField("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…", text: $draft, axis: .vertical)
+            .textFieldStyle(.plain)
+            .font(DesignTokens.fontBodyPlus)
+            .lineLimit(1...6)
+            .focused($composerFocused)
+            .padding(.vertical, 6)
+            .frame(minHeight: 30, alignment: .leading)
+    }
+
+    /// A single "+" carries everything the composer can attach: files, a
+    /// task mention, or a quote of the last reply. They used to be three
+    /// separate icons, which crowded the field for a secondary action.
+    private var composerToolsMenu: some View {
         Menu {
-            if recentTasks.isEmpty {
-                Text("暂无可引用的任务")
-            } else {
+            Button {
+                pickAttachments()
+            } label: {
+                Label("添加附件", systemImage: "paperclip")
+            }
+            Button {
+                quoteLastReply()
+            } label: {
+                Label("引用上一条回复", systemImage: "text.quote")
+            }
+            .disabled(!messages.contains { $0.role == "assistant" })
+            if !recentTasks.isEmpty {
                 Section("引用任务") {
                     ForEach(recentTasks) { task in
                         Button {
@@ -845,8 +1078,10 @@ struct ChatPanelView: View {
                 }
             }
         } label: {
-            Image(systemName: "at")
-                .font(DesignTokens.fontBody)
+            // The original resting-state look: a plain glyph, no frame or
+            // border, vertically centred in whichever row holds it.
+            Image(systemName: "plus")
+                .font(DesignTokens.fontBody.weight(.medium))
                 .foregroundStyle(theme.onSurfaceVariant)
                 .frame(width: 30, height: 30)
                 .contentShape(Circle())
@@ -854,7 +1089,37 @@ struct ChatPanelView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("引用任务")
+        .help("添加附件、引用任务或引用上一条回复")
+    }
+
+    /// A quoted excerpt shown as a removable pill above the field.
+    private func quotePillView(_ pill: QuotePill) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "text.quote")
+                .font(DesignTokens.fontMicro)
+            Text(pill.text.replacingOccurrences(of: "\n", with: " "))
+                .font(DesignTokens.fontCaption)
+                .lineLimit(1)
+                .frame(maxWidth: 220, alignment: .leading)
+            Button {
+                quotePills.removeAll { $0.id == pill.id }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .frame(width: 14, height: 14)
+                    .background(theme.onSurfaceVariant.opacity(0.14))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
+            .help("移除引用")
+        }
+        .foregroundStyle(theme.onSecondaryContainer)
+        .padding(.leading, 10)
+        .padding(.trailing, 5)
+        .padding(.vertical, 4)
+        .background(theme.secondaryContainer)
+        .clipShape(Capsule())
+        .help(pill.text)
     }
 
     private func attachmentChip(_ path: String) -> some View {
@@ -886,31 +1151,36 @@ struct ChatPanelView: View {
         .help(path)
     }
 
-    /// Send morph: idle circle → sendable rounded-13 primary → stop.
+    /// Mirrors Electron's ChatPanel exactly: while a reply streams the same
+    /// control sends when the draft has content (the runtime queues it) and
+    /// turns into stop only when the draft is empty.
     private var sendButton: some View {
-        Button {
-            if busy {
+        let showStop = busy && !canSend
+        let active = canSend || showStop
+        return Button {
+            if showStop {
                 Task { await sidecar.stopChat() }
             } else {
                 sendDraft()
             }
         } label: {
-            Image(systemName: busy ? "stop.fill" : "arrow.up")
+            Image(systemName: showStop ? "stop.fill" : "arrow.up")
                 .font(DesignTokens.fontBody.weight(.semibold))
-                .foregroundStyle(busy ? theme.onError
-                                 : canSend && !uploading ? theme.onPrimary
-                                           : theme.onSurfaceVariant.opacity(0.6))
-                .frame(width: canSend && !busy ? 40 : 34, height: 34)
-                .background(busy ? theme.error
+                .foregroundStyle(showStop ? theme.surface
+                                          : canSend && !uploading ? theme.onPrimary
+                                                                  : theme.onSurfaceVariant.opacity(0.6))
+                .frame(width: 34, height: 34)
+                .background(showStop ? theme.onSurface
                             : canSend && !uploading ? theme.primary
-                                      : theme.surfaceContainerHighest)
-                .clipShape(RoundedRectangle(
-                    cornerRadius: canSend && !busy ? 13 : 17))
+                                                    : theme.surfaceContainerHighest)
+                .clipShape(RoundedRectangle(cornerRadius: showStop ? 11 : canSend ? 13 : 20))
         }
         .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
-        .disabled(!busy && (!canSend || uploading))
+        .disabled(!active || uploading)
         .keyboardShortcut(.return, modifiers: .command)
-        .help(busy ? "停止生成" : uploading ? "附件上传中…" : "发送（⌘↩）")
+        .help(showStop ? "停止生成"
+              : uploading ? "附件上传中…"
+              : busy ? "加入消息队列（⌘↩）" : "发送（⌘↩）")
         .animation(DesignTokens.motion(DesignTokens.springFast,
                                        reduceMotion: reduceMotion),
                    value: canSend)
@@ -937,26 +1207,55 @@ struct ChatPanelView: View {
 
     private func quoteLastReply() {
         guard let last = messages.last(where: { $0.role == "assistant" }) else { return }
-        let quoted = last.text
-            .components(separatedBy: "\n")
-            .map { "> " + $0 }
-            .joined(separator: "\n")
-        draft = draft.isEmpty ? quoted + "\n\n" : draft + "\n" + quoted + "\n\n"
-        composerFocused = true
+        insertQuote(last.text)
     }
 
     private var canSend: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !attachments.isEmpty
+            || !quotePills.isEmpty
+    }
+
+    /// Attach an excerpt as a pill. The field itself stays empty; the quote
+    /// becomes a markdown block quote only at send time.
+    private func insertQuote(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !quotePills.contains(where: { $0.text == trimmed }) {
+            quotePills.append(QuotePill(text: trimmed))
+        }
+        composerFocused = true
+    }
+
+    /// Run a prepared prompt from the selection toolbar through the runtime.
+    private func sendPrompt(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        followBottom = true
+        Task { await sidecar.send(trimmed) }
+    }
+
+    /// Quote pills are expanded into block quotes here, so the model sees
+    /// what the user quoted while the composer keeps its clean pill row.
+    private func messagePayload(_ text: String) -> String {
+        let quotes = quotePills.map { pill in
+            pill.text.components(separatedBy: "\n")
+                .map { "> \($0)" }
+                .joined(separator: "\n")
+        }.joined(separator: "\n\n")
+        return [quotes, text].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
     private func sendDraft() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSend, !uploading else { return }
+        let payload = messagePayload(text)
         let paths = attachments
         if paths.isEmpty {
             draft = ""
-            Task { await sidecar.send(text) }
+            quotePills = []
+            followBottom = true
+            Task { await sidecar.send(payload) }
             return
         }
         // Attachments upload first (resources:begin/append/complete);
@@ -971,9 +1270,11 @@ struct ChatPanelView: View {
                 for path in paths {
                     resourceIDs.append(try await sidecar.uploadAttachment(path: path))
                 }
-                if await sidecar.send(text, attachments: resourceIDs) {
+                if await sidecar.send(payload, attachments: resourceIDs) {
                     draft = ""
                     attachments = []
+                    quotePills = []
+                    followBottom = true
                 } else {
                     uploadError = "附件已上传，但发送失败：\(sidecar.lastError ?? "未知错误")。草稿已保留，可重试。"
                 }
@@ -1013,14 +1314,199 @@ struct SuggestionCard: View {
 
 struct MessageView: View {
     @Environment(\.rallyTheme) private var theme
-    let message: ChatLine
-    var highlighted: Bool = false
+    nonisolated let message: ChatLine
+    nonisolated var highlighted: Bool = false
+    /// Pull the whole bubble into the composer.
+    var onQuote: (String) -> Void = { _ in }
+    /// Send a prepared prompt (translation, explanation, summary, search).
+    var onPrompt: (String) -> Void = { _ in }
+
+    @State private var hovering = false
+    @State private var selectedText: String?
+    @State private var selectionRect: CGRect?
 
     var body: some View {
         content
             .padding(highlighted ? 6 : 0)
             .background(highlighted ? theme.secondaryContainer.opacity(0.55) : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusInner))
+            .coordinateSpace(name: "message")
+            .overlay(alignment: .bottomTrailing) { hoverBar }
+            .overlay(alignment: .topLeading) { selectionBar }
+            .onHover { hovering = $0 }
+    }
+
+    // MARK: Bubble hover actions
+
+    @ViewBuilder
+    private var hoverBar: some View {
+        if hovering, message.role != "system", message.hasDisplayableContent {
+            HStack(spacing: 2) {
+                bubbleButton("doc.on.doc", help: "复制") { copyMessage() }
+                bubbleButton("arrowshape.turn.up.left", help: "引用到输入框") {
+                    onQuote(message.text)
+                }
+                Menu {
+                    Button("插入到输入框") { onQuote(message.text) }
+                    Button("复制纯文本") { copyMessage() }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(theme.surfaceContainerHigh.opacity(0.96))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.4), lineWidth: 1))
+            .padding(6)
+            .transition(.opacity)
+        }
+    }
+
+    private func bubbleButton(_ icon: String, help: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(DesignTokens.fontCaption)
+                .foregroundStyle(theme.onSurfaceVariant)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    // MARK: Selected-text toolbar
+
+    @ViewBuilder
+    private var selectionBar: some View {
+        if let selected = selectedText, !selected.isEmpty {
+            HStack(spacing: 2) {
+                selectionButton("追问") { onQuote(selected) }
+                selectionButton("AI搜索") {
+                    onPrompt("请搜索并总结以下内容：\n\n\(selected)")
+                }
+                selectionButton("复制") { copy(selected) }
+                selectionButton("翻译") {
+                    onPrompt("请把以下内容翻译成中文：\n\n\(selected)")
+                }
+                selectionButton("解释") {
+                    onPrompt("请解释以下内容：\n\n\(selected)")
+                }
+                selectionButton("总结") {
+                    onPrompt("请总结以下内容：\n\n\(selected)")
+                }
+                Menu {
+                    Button("插入到输入框") { onQuote(selected) }
+                    Button("复制纯文本") { copy(selected) }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(theme.surfaceContainerHigh.opacity(0.98))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.45), lineWidth: 1))
+            .shadow(color: .black.opacity(0.16), radius: 8, y: 2)
+            .fixedSize()
+            // Sit just above the first selected line, measured in the same
+            // "message" space the text blocks report their frames in.
+            .offset(x: max(0, selectionRect?.minX ?? 0),
+                    y: max(0, (selectionRect?.minY ?? 0) - 36))
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+        }
+    }
+
+    private func selectionButton(_ title: String,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(DesignTokens.fontCaption)
+                .foregroundStyle(theme.onSurfaceVariant)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+    }
+
+    private func copyMessage() {
+        copy(message.text)
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// What actually gets drawn for an assistant line: prose segments,
+    /// collapsible thinking, and grouped tool calls, in the order the model
+    /// produced them. Consecutive tool blocks merge into one group.
+    private enum DisplayBlock: Identifiable {
+        case text(id: String, text: String)
+        case thinking(id: String, text: String)
+        case tools(id: String, calls: [ToolCall])
+
+        var id: String {
+            switch self {
+            case .text(let id, _), .thinking(let id, _), .tools(let id, _): return id
+            }
+        }
+    }
+
+    private var displayBlocks: [DisplayBlock] {
+        let callsById = Dictionary(
+            uniqueKeysWithValues: (message.toolCalls ?? []).map { ($0.id, $0) })
+        var result: [DisplayBlock] = []
+        var index = 0
+        for block in message.blocks ?? [] {
+            defer { index += 1 }
+            switch block.type {
+            case "text":
+                if let value = block.text,
+                   !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    result.append(.text(id: "\(message.id):t\(index)", text: value))
+                }
+            case "thinking":
+                if let value = block.text,
+                   !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    result.append(.thinking(id: "\(message.id):h\(index)", text: value))
+                }
+            case "tool":
+                guard let callId = block.toolCallId, let call = callsById[callId] else { continue }
+                if let lastIndex = result.indices.last,
+                   case .tools(let groupId, var grouped) = result[lastIndex] {
+                    grouped.append(call)
+                    result[lastIndex] = .tools(id: groupId, calls: grouped)
+                } else {
+                    result.append(.tools(id: "\(message.id):g\(index)", calls: [call]))
+                }
+            default:
+                break
+            }
+        }
+        // Lines from before blocks existed only carry plain text.
+        if result.isEmpty,
+           !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result.append(.text(id: "\(message.id):raw", text: message.text))
+        }
+        return result
     }
 
     @ViewBuilder
@@ -1029,11 +1515,15 @@ struct MessageView: View {
         case "user":
             HStack {
                 Spacer(minLength: 80)
-                Text(message.text)
-                    .font(DesignTokens.fontBody)
-                    .lineSpacing(5)
-                    .foregroundStyle(theme.onPrimaryContainer)
-                    .textSelection(.enabled)
+                SelectableBlock(text: message.text,
+                                font: .systemFont(ofSize: 14),
+                                color: NSColor(theme.onPrimaryContainer),
+                                lineSpacing: 5,
+                                hugContent: true,
+                                onSelection: { text, rect in
+                                    selectedText = text
+                                    selectionRect = rect
+                                })
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background(theme.primaryContainer)
@@ -1048,18 +1538,41 @@ struct MessageView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
         default:
-            HStack(alignment: .top, spacing: 10) {
-                MascotImage(size: 28, showStatus: false)
-                    .padding(.top, 2)
-                VStack(alignment: .leading, spacing: 8) {
-                    MarkdownText(text: message.text)
-                    if message.streaming {
-                        ProgressView()
-                            .controlSize(.small)
+            if displayBlocks.isEmpty {
+                // No prose and no renderable block: the runtime emits these
+                // between tool rounds. Draw nothing instead of an empty
+                // bubble with avatar and padding.
+                EmptyView()
+            } else {
+                HStack(alignment: .top, spacing: 10) {
+                    MascotImage(size: 28, showStatus: false, animated: false)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(displayBlocks.enumerated()), id: \.offset) { pair in
+                            switch pair.element {
+                            case .text(let id, let text):
+                                MarkdownText(text: text,
+                                             onSelection: { selected, rect in
+                                                 selectedText = selected
+                                                 selectionRect = rect
+                                             })
+                                    .equatable()
+                                    .id(id)
+                            case .thinking(let id, let text):
+                                ThinkingBlockView(text: text, streaming: message.streaming)
+                                    .id(id)
+                            case .tools(let id, let calls):
+                                ToolCallsView(calls: calls)
+                                    .id(id)
+                            }
+                        }
+                        if message.streaming {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
                     }
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 .background(theme.surfaceContainerLow)
                 .clipShape(UnevenRoundedRectangle(
                     topLeadingRadius: 6, bottomLeadingRadius: 22,
@@ -1068,13 +1581,120 @@ struct MessageView: View {
         }
     }
 }
+}
+
+/// Collapsible thinking segment. Collapsed by default; the label flips to
+/// "收起思考" while open. No chevron glyph by design.
+struct ThinkingBlockView: View {
+    @Environment(\.rallyTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let text: String
+    let streaming: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(DesignTokens.motion(DesignTokens.springFast,
+                                                  reduceMotion: reduceMotion)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(DesignTokens.fontCaption)
+                    Text(streaming ? "思考中…" : expanded ? "收起思考" : "思考内容")
+                        .font(DesignTokens.fontLabel.weight(.medium))
+                }
+                .foregroundStyle(theme.onSurfaceVariant)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(expanded ? "收起思考内容" : "展开思考内容")
+            if expanded {
+                Text(text)
+                    .font(DesignTokens.fontCaption)
+                    .lineSpacing(4)
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 20)
+            }
+        }
+    }
+}
+
+/// Tool invocations attached to one assistant turn: status, name, input
+/// excerpt and elapsed time, one row per call.
+struct ToolCallsView: View {
+    @Environment(\.rallyTheme) private var theme
+    let calls: [ToolCall]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(calls) { call in
+                HStack(spacing: 6) {
+                    statusIcon(call)
+                    Text(call.name)
+                        .font(DesignTokens.fontLabel.weight(.medium))
+                        .foregroundStyle(theme.onSurface)
+                        .lineLimit(1)
+                    Text(call.input)
+                        .font(DesignTokens.fontCaption)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if let elapsed = elapsed(call) {
+                        Text(elapsed)
+                            .font(DesignTokens.fontMicro)
+                            .foregroundStyle(theme.onSurfaceVariant)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(theme.surfaceContainerLow)
+                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func statusIcon(_ call: ToolCall) -> some View {
+        switch call.status {
+        case "running":
+            ProgressView().controlSize(.mini)
+        case "error":
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(DesignTokens.fontMicro)
+                .foregroundStyle(theme.error)
+        case "interrupted":
+            Image(systemName: "pause.circle")
+                .font(DesignTokens.fontMicro)
+                .foregroundStyle(theme.onSurfaceVariant)
+        default:
+            Circle()
+                .fill(theme.ok)
+                .frame(width: 6, height: 6)
+        }
+    }
+
+    private func elapsed(_ call: ToolCall) -> String? {
+        guard let endedAt = call.endedAt else { return nil }
+        let seconds = max(0, (endedAt - call.startedAt) / 1000)
+        if seconds < 1 { return String(format: "%.1fs", seconds) }
+        if seconds < 60 { return "\(Int(seconds))s" }
+        return "\(Int(seconds / 60))m"
+    }
+}
 
 /// Minimal markdown: fenced code blocks, ATX headings, bullet lines, and
 /// inline formatting via AttributedString. Rich rendering (tables, math,
 /// tool steps) lands with the conversation milestone.
 struct MarkdownText: View {
     @Environment(\.rallyTheme) private var theme
-    let text: String
+    nonisolated let text: String
+    var onSelection: (String?, CGRect?) -> Void = { _, _ in }
 
     private enum Block {
         case paragraph(String)
@@ -1125,13 +1745,20 @@ struct MarkdownText: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .paragraph(let s):
-                    Text(inline(s))
-                        .font(DesignTokens.fontBody)
-                        .lineSpacing(5)
-                        .textSelection(.enabled)
+                    SelectableBlock(text: s,
+                                    font: .systemFont(ofSize: 14),
+                                    color: NSColor(theme.onSurface),
+                                    lineSpacing: 5,
+                                    parseInlineMarkdown: true,
+                                    onSelection: onSelection)
                 case .heading(let level, let s):
-                    Text(inline(s))
-                        .font(level == 1 ? DesignTokens.fontTitle : DesignTokens.fontBodyPlus.weight(.semibold))
+                    SelectableBlock(text: s,
+                                    font: .systemFont(ofSize: level == 1 ? 20 : 14.5,
+                                                      weight: .semibold),
+                                    color: NSColor(theme.onSurface),
+                                    lineSpacing: 2,
+                                    parseInlineMarkdown: true,
+                                    onSelection: onSelection)
                         .padding(.top, 4)
                 case .bullet(let s):
                     HStack(alignment: .top, spacing: 8) {
@@ -1139,16 +1766,20 @@ struct MarkdownText: View {
                             .fill(theme.onSurfaceVariant)
                             .frame(width: 5, height: 5)
                             .padding(.top, 7)
-                        Text(inline(s))
-                            .font(DesignTokens.fontBody)
-                            .lineSpacing(5)
-                            .textSelection(.enabled)
+                        SelectableBlock(text: s,
+                                        font: .systemFont(ofSize: 14),
+                                        color: NSColor(theme.onSurface),
+                                        lineSpacing: 5,
+                                        parseInlineMarkdown: true,
+                                        onSelection: onSelection)
                     }
                 case .code(let s):
                     ScrollView(.horizontal, showsIndicators: false) {
-                        Text(s)
-                            .font(DesignTokens.fontMono)
-                            .textSelection(.enabled)
+                        SelectableBlock(text: s,
+                                        font: .monospacedSystemFont(ofSize: 12.5, weight: .regular),
+                                        color: NSColor(theme.onSurface),
+                                        lineSpacing: 2,
+                                        onSelection: onSelection)
                             .padding(12)
                     }
                     .background(theme.surfaceContainer)
@@ -1156,12 +1787,6 @@ struct MarkdownText: View {
                 }
             }
         }
-    }
-
-    private func inline(_ s: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: s, options: options)) ?? AttributedString(s)
     }
 }
 
@@ -1576,5 +2201,95 @@ struct IconButtonView: View {
         .disabled(!enabled)
         .onHover { hovering = $0 }
         .help(help)
+    }
+}
+
+/// Reports whether the surrounding scroll view is parked at the bottom.
+/// SwiftUI on macOS 14 has no scroll-offset API, so this reads the real
+/// NSScrollView geometry instead of inferring from a content view's
+/// appear/disappear (which fires from lazy prefetch and made the pin
+/// flicker). Only threshold crossings are emitted.
+struct BottomPinObserver: NSViewRepresentable {
+    var onPinChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = Probe()
+        view.onPinChange = onPinChange
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? Probe)?.onPinChange = onPinChange
+    }
+
+    @MainActor
+    final class Probe: NSView {
+        var onPinChange: ((Bool) -> Void)?
+        private var lastPinned: Bool?
+        private var reportedOnce = false
+        private var attached = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // SwiftUI finishes inserting the scroll view after this call.
+            DispatchQueue.main.async { [weak self] in self?.attach() }
+        }
+
+        /// layout() gives a second chance if the scroll view was not there
+        /// yet; it is a no-op once attached.
+        override func layout() {
+            super.layout()
+            if !attached { attach() }
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        private func attach() {
+            guard !attached, let scroll = enclosingScrollView else { return }
+            attached = true
+            NotificationCenter.default.removeObserver(self)
+            // Only the clip view: content growth (streaming) must not count
+            // as the reader leaving the bottom.
+            scroll.contentView.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(geometryChanged),
+                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+            evaluate()
+        }
+
+        @objc private func geometryChanged() {
+            evaluate()
+        }
+
+        private func evaluate() {
+            guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
+            let distance = document.frame.height - scroll.contentView.bounds.maxY
+            let pinned = distance <= 24
+            let previous = lastPinned
+            lastPinned = pinned
+            // The first reading describes where the empty/short list starts,
+            // not a user decision; seeding "not pinned" there would disable
+            // auto-follow before the first scroll ever happened.
+            guard reportedOnce else {
+                reportedOnce = true
+                return
+            }
+            guard pinned != previous else { return }
+            onPinChange?(pinned)
+        }
+    }
+}
+
+extension MessageView: Equatable {
+    nonisolated static func == (left: MessageView, right: MessageView) -> Bool {
+        left.message == right.message && left.highlighted == right.highlighted
+    }
+}
+
+extension MarkdownText: Equatable {
+    nonisolated static func == (left: MarkdownText, right: MarkdownText) -> Bool {
+        left.text == right.text
     }
 }

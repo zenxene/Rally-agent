@@ -111,8 +111,15 @@ struct SettingsSheet: View {
                 HStack(spacing: 12) {
                     MascotImage(size: 40, showStatus: false)
                     TextField("名字", text: $name)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
                         .font(DesignTokens.fontBody)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(theme.surfaceContainerHigh.opacity(0.6))
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
+                        // Neutral outline only; no focus emphasis (NO-UI-02).
+                        .overlay(RoundedRectangle(cornerRadius: DesignTokens.radiusRow)
+                            .stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
                     Button(saving ? "保存中…" : "保存") {
                         saving = true
                         Task {
@@ -193,8 +200,14 @@ struct SettingsSheet: View {
                 }
                 HStack(spacing: 10) {
                     TextField("#RRGGBB", text: $customHexDraft)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
                         .font(DesignTokens.fontMono)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(theme.surfaceContainerHigh.opacity(0.6))
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
+                        .overlay(RoundedRectangle(cornerRadius: DesignTokens.radiusRow)
+                            .stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
                         .frame(width: 130)
                         .onSubmit { applyCustomHex() }
                     Button("应用") { applyCustomHex() }

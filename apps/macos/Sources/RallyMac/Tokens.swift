@@ -9,8 +9,10 @@ import SwiftUI
 enum DesignTokens {
     // Top bar: traffic-light center and toolbar-control center both derive
     // from barHeight / 2. Never hard-code a traffic-light y elsewhere.
+    // The bar is its own row again; the cards sit panelInset below it.
     static let barHeight: CGFloat = 40
     static var barCenterY: CGFloat { barHeight / 2 }
+    static var panelHeaderHeight: CGFloat { 48 }
 
     // Layout
     static let sidebarWidth: CGFloat = 240
@@ -19,18 +21,18 @@ enum DesignTokens {
     static let dividerWidth: CGFloat = 4
     static let contentMaxWidth: CGFloat = 720
 
-    // Corner radii. Panel 24 (P0 rollback from M1.6's 14); composer and
-    // connection/identity cards 26 and task cards 24 per the Electron
-    // audit; inner/row stay for small controls.
-    static let radiusPanel: CGFloat = 24
+    // Corner radii. Panel radius matches the window's own corner (measured
+    // 9pt on this macOS build) so the cards' four corners read as the same
+    // curvature as the window frame; composer and cards keep the original
+    // larger radii for their own shapes.
+    static let radiusPanel: CGFloat = 9
     static var panelRadius: CGFloat { radiusPanel }
     static let radiusComposer: CGFloat = 26
     static let radiusCard: CGFloat = 24
     static let radiusInner: CGFloat = 10
     static let radiusRow: CGFloat = 8
 
-    // Capsule tab bar (right card top): 64pt row, 30pt tabs.
-    static let capsuleBarHeight: CGFloat = 64
+    // Panel header rows use barHeight above; capsule tabs are 30pt tall.
     static let capsuleTabHeight: CGFloat = 30
 
     // Spacing, 4pt scale.
