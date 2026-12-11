@@ -53,6 +53,10 @@ final class WorkSurfaceStore: ObservableObject {
     @Published private(set) var tabs: [WorkTab] = []
     /// nil means the workstation overview capsule tab is active.
     @Published var activeID: String?
+    /// URL a message link asked the embedded browser to load. Set after
+    /// `open(toolID: "browser")`; the browser view consumes it on appear
+    /// or on change, whichever comes first.
+    @Published var pendingURL: URL?
 
     private let tabsKey = "rally.workTabs"
     private let activeKey = "rally.workActiveTab"

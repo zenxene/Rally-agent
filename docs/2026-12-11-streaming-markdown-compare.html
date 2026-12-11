@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>流式 Markdown 渲染器对照 — Electron vs Swift（2026-12-11）</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px; font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; color: #191c1f; background: #f9f9fd; }
+  main { max-width: 1440px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 40px 0 4px; }
+  h3 { font-size: 13px; font-weight: 600; color: #41474e; margin: 18px 0 6px; }
+  .meta { color: #41474e; margin: 0 0 8px; }
+  .gap { background: #edeef1; border-radius: 8px; padding: 8px 12px; margin: 6px 0 10px; font-size: 13px; }
+  .pair { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+  figure { margin: 0; flex: 1 1 640px; min-width: 320px; }
+  figcaption { font-size: 12px; color: #41474e; margin-bottom: 4px; }
+  img { max-width: 100%; height: auto; border: 1px solid #c1c7cf; border-radius: 8px; background: #fff; }
+  table { border-collapse: collapse; margin: 8px 0 24px; font-size: 13px; }
+  th, td { border: 1px solid #c1c7cf; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #edeef1; }
+</style>
+</head>
+<body>
+<main>
+<h1>流式 Markdown 渲染器：Electron 基准 vs Swift 现状 并排对照</h1>
+<p class="meta">日期 2026-12-11 · 同一 seed 色 mist #33658E（默认预设）· 明暗各一套 · 气泡同为 640px 宽、1x 像素密度 ·
+Electron 侧由 react-markdown@10.1.0 + remark-gfm@4.0.1 与编译后的原版 CSS 渲染（复刻 RichText.tsx 三处定制）；
+Swift 侧由真实 MarkdownText 气泡离屏渲染（NSHostingView，mist 预设）。</p>
+
+<h2>差距总表</h2>
+<table>
+  <tr><th>#</th><th>样本</th><th>Swift 现状与基准的差距</th></tr>
+  <tr><td>1</td><td>01-headings-inline（标题层级与行内样式（粗/斜/删除线/行内代码/链接））</td><td>Swift 标题字号自成体系（20/14.5pt vs 原版 1.35/1.2/1.1em）；多行段落会被拆成独立段</td></tr>
+  <tr><td>2</td><td>02-table（表格（对齐方式、紧凑表、宽表横向滚动））</td><td>Swift 完全不支持表格，全部散成段落文本</td></tr>
+  <tr><td>3</td><td>03-code（围栏代码块（swift / typescript / 无语言 / 长行横向滚动））</td><td>Swift 不识别语言标注；代码块底色用 surfaceContainer（比原版 sunken 深一档）、内边距与圆角不同</td></tr>
+  <tr><td>4</td><td>04-tasks（任务列表（只读 checkbox）与混合列表）</td><td>Swift 不支持任务列表，checkbox 行散成普通段落</td></tr>
+  <tr><td>5</td><td>05-lists（无序/有序列表与多级嵌套）</td><td>Swift 只认单层 - 行，无编号、无嵌套缩进</td></tr>
+  <tr><td>6</td><td>06-quote-hr（引用块与水平线）</td><td>Swift 不支持引用与水平线</td></tr>
+  <tr><td>7</td><td>07-media-link（图片（不加载远端）与链接）</td><td>Swift 无链接点击处理；图片按 inline 解析行为渲染（与原版「查看图片」按钮不一致）</td></tr>
+  <tr><td>8</td><td>08-footnote（脚注（remark-gfm footnotes））</td><td>Swift 不支持脚注</td></tr>
+  <tr><td>9</td><td>09-streaming-half（流式半截状态（未闭合围栏/半行表格/未闭合行内语法））</td><td>两侧对半截语法都需不崩不闪；Swift 现状整段全量重解析（任务明令禁止的方案）</td></tr>
+  <tr><td>10</td><td>10-long-reply（长回复（>5000 字、4 个代码块））</td><td>用于滚动与流式性能实测的基准样本</td></tr>
+</table>
+
+
+<section>
+  <h2>01-headings-inline — 标题层级与行内样式（粗/斜/删除线/行内代码/链接）</h2>
+  <p class="gap"><b>差距：</b>Swift 标题字号自成体系（20/14.5pt vs 原版 1.35/1.2/1.1em）；多行段落会被拆成独立段</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/01-headings-inline-light.png" alt="electron 01-headings-inline light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/01-headings-inline-light.png" alt="swift 01-headings-inline light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/01-headings-inline-dark.png" alt="electron 01-headings-inline dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/01-headings-inline-dark.png" alt="swift 01-headings-inline dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>02-table — 表格（对齐方式、紧凑表、宽表横向滚动）</h2>
+  <p class="gap"><b>差距：</b>Swift 完全不支持表格，全部散成段落文本</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/02-table-light.png" alt="electron 02-table light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/02-table-light.png" alt="swift 02-table light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/02-table-dark.png" alt="electron 02-table dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/02-table-dark.png" alt="swift 02-table dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>03-code — 围栏代码块（swift / typescript / 无语言 / 长行横向滚动）</h2>
+  <p class="gap"><b>差距：</b>Swift 不识别语言标注；代码块底色用 surfaceContainer（比原版 sunken 深一档）、内边距与圆角不同</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/03-code-light.png" alt="electron 03-code light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/03-code-light.png" alt="swift 03-code light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/03-code-dark.png" alt="electron 03-code dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/03-code-dark.png" alt="swift 03-code dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>04-tasks — 任务列表（只读 checkbox）与混合列表</h2>
+  <p class="gap"><b>差距：</b>Swift 不支持任务列表，checkbox 行散成普通段落</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/04-tasks-light.png" alt="electron 04-tasks light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/04-tasks-light.png" alt="swift 04-tasks light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/04-tasks-dark.png" alt="electron 04-tasks dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/04-tasks-dark.png" alt="swift 04-tasks dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>05-lists — 无序/有序列表与多级嵌套</h2>
+  <p class="gap"><b>差距：</b>Swift 只认单层 - 行，无编号、无嵌套缩进</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/05-lists-light.png" alt="electron 05-lists light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/05-lists-light.png" alt="swift 05-lists light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/05-lists-dark.png" alt="electron 05-lists dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/05-lists-dark.png" alt="swift 05-lists dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>06-quote-hr — 引用块与水平线</h2>
+  <p class="gap"><b>差距：</b>Swift 不支持引用与水平线</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/06-quote-hr-light.png" alt="electron 06-quote-hr light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/06-quote-hr-light.png" alt="swift 06-quote-hr light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/06-quote-hr-dark.png" alt="electron 06-quote-hr dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/06-quote-hr-dark.png" alt="swift 06-quote-hr dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>07-media-link — 图片（不加载远端）与链接</h2>
+  <p class="gap"><b>差距：</b>Swift 无链接点击处理；图片按 inline 解析行为渲染（与原版「查看图片」按钮不一致）</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/07-media-link-light.png" alt="electron 07-media-link light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/07-media-link-light.png" alt="swift 07-media-link light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/07-media-link-dark.png" alt="electron 07-media-link dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/07-media-link-dark.png" alt="swift 07-media-link dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>08-footnote — 脚注（remark-gfm footnotes）</h2>
+  <p class="gap"><b>差距：</b>Swift 不支持脚注</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/08-footnote-light.png" alt="electron 08-footnote light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/08-footnote-light.png" alt="swift 08-footnote light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/08-footnote-dark.png" alt="electron 08-footnote dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/08-footnote-dark.png" alt="swift 08-footnote dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>09-streaming-half — 流式半截状态（未闭合围栏/半行表格/未闭合行内语法）</h2>
+  <p class="gap"><b>差距：</b>两侧对半截语法都需不崩不闪；Swift 现状整段全量重解析（任务明令禁止的方案）</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/09-streaming-half-light.png" alt="electron 09-streaming-half light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/09-streaming-half-light.png" alt="swift 09-streaming-half light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/09-streaming-half-dark.png" alt="electron 09-streaming-half dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/09-streaming-half-dark.png" alt="swift 09-streaming-half dark">
+    </figure>
+  </div>
+</section>
+
+<section>
+  <h2>10-long-reply — 长回复（>5000 字、4 个代码块）</h2>
+  <p class="gap"><b>差距：</b>用于滚动与流式性能实测的基准样本</p>
+  <h3>浅色（mist-light）</h3>
+  
+  <div class="pair" data-theme="light">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/10-long-reply-light.png" alt="electron 10-long-reply light">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/10-long-reply-light.png" alt="swift 10-long-reply light">
+    </figure>
+  </div>
+  <h3>深色（mist-dark）</h3>
+  
+  <div class="pair" data-theme="dark">
+    <figure>
+      <figcaption>Electron 基准（react-markdown + remark-gfm）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/electron/10-long-reply-dark.png" alt="electron 10-long-reply dark">
+    </figure>
+    <figure>
+      <figcaption>Swift 现状（MarkdownText）</figcaption>
+      <img src="../.agent/evidence/checks/2026-12-11-streaming-markdown-compare/swift/10-long-reply-dark.png" alt="swift 10-long-reply dark">
+    </figure>
+  </div>
+</section>
+</main>
+</body>
+</html>

@@ -65,6 +65,7 @@ final class BrowserModel: ObservableObject {
 
 struct BrowserView: View {
     @Environment(\.rallyTheme) private var theme
+    @EnvironmentObject private var store: WorkSurfaceStore
     @StateObject private var model = BrowserModel()
     @FocusState private var addressFocused: Bool
 
@@ -81,6 +82,16 @@ struct BrowserView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        // Message links park their URL in the store; consume it whether the
+        // tab is mounting right now or was already open.
+        .onAppear { consumePendingURL() }
+        .onChange(of: store.pendingURL) { _, _ in consumePendingURL() }
+    }
+
+    private func consumePendingURL() {
+        guard let url = store.pendingURL else { return }
+        store.pendingURL = nil
+        model.load(url.absoluteString)
     }
 
     private var toolbar: some View {

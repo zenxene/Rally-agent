@@ -11,11 +11,19 @@ struct SelectableText: NSViewRepresentable {
     var font: NSFont = .systemFont(ofSize: 14)
     var color: NSColor = .labelColor
     var lineSpacing: CGFloat = 0
-    /// Assistant prose keeps inline markdown (bold, code spans, links).
-    var parseInlineMarkdown: Bool = false
     /// Shrink to the text's natural width (user bubbles) instead of taking
     /// all the width offered by the parent stack.
     var hugContent: Bool = false
+    /// Pre-built rich text from the markdown renderer. When set it wins over
+    /// `text`, and `preparedKey` becomes the layout cache key.
+    var prepared: NSAttributedString?
+    var preparedKey: String?
+    /// Link colour for actionable markdown links; nil keeps AppKit's
+    /// default link treatment for callers that don't style links.
+    var linkColor: NSColor?
+    /// Handles link clicks (http(s) URLs from markdown, `footnote:` URLs
+    /// from footnote references). Return true when the click was handled.
+    var onLinkClick: ((URL) -> Bool)?
     /// Reports the selection text and its bounding rect in this view's
     /// coordinates (top-left origin), or (nil, nil) when it collapses.
     var onSelectionChange: (String?, CGRect?) -> Void = { _, _ in }
@@ -45,7 +53,15 @@ struct SelectableText: NSViewRepresentable {
 
     func updateNSView(_ view: NSTextView, context: Context) {
         context.coordinator.onSelectionChange = onSelectionChange
-        let value = context.coordinator.attributed(for: styleKey) { attributedString() }
+        context.coordinator.onLinkClick = onLinkClick
+        if let linkColor {
+            // Markdown links carry their own accent colour and never the
+            // baseline's underline (the original only underlines on hover).
+            view.linkTextAttributes = [.foregroundColor: linkColor,
+                                       .underlineStyle: 0]
+        }
+        let key = preparedKey ?? styleKey
+        let value = context.coordinator.attributed(for: key) { attributedString() }
         if view.textStorage?.isEqual(to: value) != true {
             view.textStorage?.setAttributedString(value)
         }
@@ -54,7 +70,7 @@ struct SelectableText: NSViewRepresentable {
     /// Identity of the rendered text plus its typography. Changing any of
     /// these invalidates the coordinator's measurement cache.
     private var styleKey: String {
-        "\(text)|\(font.fontName)|\(font.pointSize)|\(color.description)|\(lineSpacing)|\(parseInlineMarkdown)"
+        "\(text)|\(font.fontName)|\(font.pointSize)|\(color.description)|\(lineSpacing)"
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextView, context: Context) -> CGSize? {
@@ -63,10 +79,11 @@ struct SelectableText: NSViewRepresentable {
               let layout = nsView.layoutManager
         else { return nil }
         // Scrolling asks for the size repeatedly; without this cache every
-        // pass re-ran ensureLayout on the whole block, which is what made
-        // the message list stutter on long histories.
+        // pass re-ran ensureLayout on the whole block, which is what made the
+        // message list stutter on long histories.
         if let cached = context.coordinator.measuredSize(for: width) { return cached }
-        let attributed = context.coordinator.attributed(for: styleKey) { attributedString() }
+        let key = preparedKey ?? styleKey
+        let attributed = context.coordinator.attributed(for: key) { attributedString() }
         guard hugContent else {
             container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
             layout.ensureLayout(for: container)
@@ -89,43 +106,20 @@ struct SelectableText: NSViewRepresentable {
     }
 
     private func attributedString() -> NSAttributedString {
+        if let prepared { return prepared }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = lineSpacing
-        let baseAttributes: [NSAttributedString.Key: Any] = [
+        return NSAttributedString(string: text, attributes: [
             .font: font,
             .foregroundColor: color,
             .paragraphStyle: paragraph,
-        ]
-        guard parseInlineMarkdown else {
-            return NSAttributedString(string: text, attributes: baseAttributes)
-        }
-        let parsed = (try? NSMutableAttributedString(
-            markdown: text,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? NSMutableAttributedString(string: text)
-        let fullRange = NSRange(location: 0, length: parsed.length)
-        // Keep bold/italic intent from the markdown parse, but apply this
-        // surface's font family, size, colour and paragraph spacing.
-        parsed.enumerateAttribute(.font, in: fullRange) { value, range, _ in
-            var traits: NSFontTraitMask = []
-            if let existing = value as? NSFont {
-                let symbolic = existing.fontDescriptor.symbolicTraits
-                if symbolic.contains(.bold) { traits.insert(.boldFontMask) }
-                if symbolic.contains(.italic) { traits.insert(.italicFontMask) }
-            }
-            let resolved = NSFontManager.shared.convert(font, toHaveTrait: traits)
-            parsed.addAttributes([
-                .font: resolved,
-                .foregroundColor: color,
-                .paragraphStyle: paragraph,
-            ], range: range)
-        }
-        return parsed
+        ])
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var onSelectionChange: (String?, CGRect?) -> Void
+        var onLinkClick: ((URL) -> Bool)?
         private var styleKey = ""
         private var cachedAttributed: NSAttributedString?
         private var measured: [CGFloat: CGSize] = [:]
@@ -155,6 +149,24 @@ struct SelectableText: NSViewRepresentable {
 
         func store(size: CGSize, for width: CGFloat) {
             measured[width] = size
+        }
+
+        /// Markdown link activation: http(s) URLs go to the caller (which
+        /// opens the embedded browser) and `footnote:` URLs scroll to the
+        /// footnote block. Returning false lets AppKit fall back to its own
+        /// default (opening the URL externally).
+        func textView(_ textView: NSTextView, clickedOnLink link: Any,
+                      at charIndex: Int) -> Bool {
+            let url: URL?
+            if let value = link as? URL {
+                url = value
+            } else if let value = link as? String {
+                url = URL(string: value)
+            } else {
+                url = nil
+            }
+            guard let url, let handler = onLinkClick else { return false }
+            return handler(url)
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -191,8 +203,11 @@ struct SelectableBlock: View {
     var font: NSFont = .systemFont(ofSize: 14)
     var color: NSColor = .labelColor
     var lineSpacing: CGFloat = 0
-    var parseInlineMarkdown: Bool = false
     var hugContent: Bool = false
+    var prepared: NSAttributedString?
+    var preparedKey: String?
+    var linkColor: NSColor?
+    var onLinkClick: ((URL) -> Bool)?
     var onSelection: (String?, CGRect?) -> Void = { _, _ in }
 
     @State private var frame: CGRect = .zero
@@ -202,8 +217,11 @@ struct SelectableBlock: View {
                        font: font,
                        color: color,
                        lineSpacing: lineSpacing,
-                       parseInlineMarkdown: parseInlineMarkdown,
                        hugContent: hugContent,
+                       prepared: prepared,
+                       preparedKey: preparedKey,
+                       linkColor: linkColor,
+                       onLinkClick: onLinkClick,
                        onSelectionChange: { selected, rect in
                            guard let rect else {
                                onSelection(nil, nil)

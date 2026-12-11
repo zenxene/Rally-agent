@@ -715,12 +715,24 @@ private struct ComposerFieldHeightKey: PreferenceKey {
     }
 }
 
+/// Footnote reference tap payload: the scroll target (a footnote block's
+/// view id) plus a nonce so tapping the same reference twice still fires
+/// the change that drives `proxy.scrollTo`.
+private struct FootnoteJump: Equatable {
+    var anchor: String
+    var nonce: Int
+}
+
 struct ChatPanelView: View {
     @EnvironmentObject private var sidecar: SidecarManager
+    @EnvironmentObject private var workStore: WorkSurfaceStore
     @Environment(\.rallyTheme) private var theme
     @Binding var highlightedID: String?
     var onSearch: () -> Void
     var onOpenOverview: () -> Void
+    /// Footnote reference taps: scroll target plus a nonce so tapping the
+    /// same reference twice still fires the change.
+    @State private var footnoteJump: FootnoteJump?
     @State private var draft = ""
     @State private var attachments: [String] = []
     @State private var quotePills: [QuotePill] = []
@@ -864,6 +876,12 @@ struct ChatPanelView: View {
                     scrollToBottom(proxy, force: true)
                 }
             }
+            .onChange(of: footnoteJump) { _, jump in
+                guard let jump else { return }
+                withAnimation(.easeOut(duration: 0.3)) {
+                    proxy.scrollTo(jump.anchor, anchor: .center)
+                }
+            }
         }
     }
 
@@ -881,7 +899,18 @@ struct ChatPanelView: View {
                 MessageView(message: message,
                             highlighted: message.id == highlightedID,
                             onQuote: insertQuote,
-                            onPrompt: sendPrompt)
+                            onPrompt: sendPrompt,
+                            onLink: { url in
+                                // Baseline behaviour: markdown links open in
+                                // the embedded browser tab.
+                                workStore.open(toolID: "browser")
+                                workStore.pendingURL = url
+                            },
+                            onFootnoteRef: { anchor in
+                                footnoteJump = FootnoteJump(
+                                    anchor: anchor,
+                                    nonce: (footnoteJump?.nonce ?? -1) + 1)
+                            })
                     .equatable()
                     .id(message.id)
             }
@@ -1326,6 +1355,10 @@ struct MessageView: View {
     var onQuote: (String) -> Void = { _ in }
     /// Send a prepared prompt (translation, explanation, summary, search).
     var onPrompt: (String) -> Void = { _ in }
+    /// Open a markdown link/image in the embedded browser tab.
+    var onLink: (URL) -> Void = { _ in }
+    /// Scroll the reader to a footnote definition anchor.
+    var onFootnoteRef: (String) -> Void = { _ in }
 
     @State private var hovering = false
     @State private var selectedText: String?
@@ -1558,9 +1591,14 @@ struct MessageView: View {
                             switch pair.element {
                             case .text(let id, let text):
                                 MarkdownText(text: text,
+                                             streamID: id,
                                              onSelection: { selected, rect in
                                                  selectedText = selected
                                                  selectionRect = rect
+                                             },
+                                             onLink: onLink,
+                                             onFootnoteRef: { ref in
+                                                 onFootnoteRef("footnote-\(id)-\(ref)")
                                              })
                                     .equatable()
                                     .id(id)
@@ -1691,128 +1729,6 @@ struct ToolCallsView: View {
         if seconds < 1 { return String(format: "%.1fs", seconds) }
         if seconds < 60 { return "\(Int(seconds))s" }
         return "\(Int(seconds / 60))m"
-    }
-}
-
-/// Minimal markdown: fenced code blocks, ATX headings, bullet lines, and
-/// inline formatting via AttributedString. Rich rendering (tables, math,
-/// tool steps) lands with the conversation milestone.
-struct MarkdownText: View {
-    @Environment(\.rallyTheme) private var theme
-    nonisolated let text: String
-    var onSelection: (String?, CGRect?) -> Void = { _, _ in }
-
-    enum Block {
-        case paragraph(String)
-        case heading(Int, String)
-        case code(String)
-        case bullet(String)
-    }
-
-    /// Block parsing is pure and repeatable, so results are reused by text.
-    /// Lazy rows are rebuilt while scrolling; without this cache every pass
-    /// re-split and re-parsed the whole message.
-    @MainActor private static var parseCache: [String: [Block]] = [:]
-    @MainActor private static var parseOrder: [String] = []
-
-    private var blocks: [Block] {
-        if let cached = Self.parseCache[text] { return cached }
-        let parsed = parseBlocks()
-        Self.parseCache[text] = parsed
-        Self.parseOrder.append(text)
-        if Self.parseOrder.count > 300 {
-            for key in Self.parseOrder.prefix(100) {
-                Self.parseCache.removeValue(forKey: key)
-            }
-            Self.parseOrder.removeFirst(100)
-        }
-        return parsed
-    }
-
-    func parseBlocks() -> [Block] {
-        var result: [Block] = []
-        var codeLines: [String] = []
-        var inCode = false
-        for line in text.components(separatedBy: "\n") {
-            if line.hasPrefix("```") {
-                if inCode {
-                    result.append(.code(codeLines.joined(separator: "\n")))
-                    codeLines = []
-                }
-                inCode = !inCode
-                continue
-            }
-            if inCode {
-                codeLines.append(line)
-                continue
-            }
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty { continue }
-            if trimmed.hasPrefix("### ") {
-                result.append(.heading(3, String(trimmed.dropFirst(4))))
-            } else if trimmed.hasPrefix("## ") {
-                result.append(.heading(2, String(trimmed.dropFirst(3))))
-            } else if trimmed.hasPrefix("# ") {
-                result.append(.heading(1, String(trimmed.dropFirst(2))))
-            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                result.append(.bullet(String(trimmed.dropFirst(2))))
-            } else {
-                result.append(.paragraph(trimmed))
-            }
-        }
-        if inCode, !codeLines.isEmpty {
-            result.append(.code(codeLines.joined(separator: "\n")))
-        }
-        return result
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .paragraph(let s):
-                    SelectableBlock(text: s,
-                                    font: .systemFont(ofSize: 14),
-                                    color: NSColor(theme.onSurface),
-                                    lineSpacing: 5,
-                                    parseInlineMarkdown: true,
-                                    onSelection: onSelection)
-                case .heading(let level, let s):
-                    SelectableBlock(text: s,
-                                    font: .systemFont(ofSize: level == 1 ? 20 : 14.5,
-                                                      weight: .semibold),
-                                    color: NSColor(theme.onSurface),
-                                    lineSpacing: 2,
-                                    parseInlineMarkdown: true,
-                                    onSelection: onSelection)
-                        .padding(.top, 4)
-                case .bullet(let s):
-                    HStack(alignment: .top, spacing: 8) {
-                        Circle()
-                            .fill(theme.onSurfaceVariant)
-                            .frame(width: 5, height: 5)
-                            .padding(.top, 7)
-                        SelectableBlock(text: s,
-                                        font: .systemFont(ofSize: 14),
-                                        color: NSColor(theme.onSurface),
-                                        lineSpacing: 5,
-                                        parseInlineMarkdown: true,
-                                        onSelection: onSelection)
-                    }
-                case .code(let s):
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        SelectableBlock(text: s,
-                                        font: .monospacedSystemFont(ofSize: 12.5, weight: .regular),
-                                        color: NSColor(theme.onSurface),
-                                        lineSpacing: 2,
-                                        onSelection: onSelection)
-                            .padding(12)
-                    }
-                    .background(theme.surfaceContainer)
-                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusInner))
-                }
-            }
-        }
     }
 }
 
@@ -2314,11 +2230,5 @@ struct BottomPinObserver: NSViewRepresentable {
 extension MessageView: Equatable {
     nonisolated static func == (left: MessageView, right: MessageView) -> Bool {
         left.message == right.message && left.highlighted == right.highlighted
-    }
-}
-
-extension MarkdownText: Equatable {
-    nonisolated static func == (left: MarkdownText, right: MarkdownText) -> Bool {
-        left.text == right.text
     }
 }

@@ -34,50 +34,68 @@ final class RallyMacTests: XCTestCase {
         XCTAssertEqual(TerminalViewModel.stripANSI("plain text"), "plain text")
     }
 
-    // MARK: - MarkdownText.parseBlocks
+    // MARK: - MarkdownStreamStore block splitting
+
+    private func plain(_ inline: [MDInline]) -> String {
+        inline.map { node in
+            switch node {
+            case .text(let s), .code(let s): return s
+            case .strong(let c), .emphasis(let c), .strike(let c),
+                 .plainLink(let c): return plain(c)
+            case .link(let label, _): return plain(label)
+            case .image(let alt, _): return alt
+            case .footnoteRef(let id): return "[^\(id)]"
+            }
+        }.joined()
+    }
 
     @MainActor
-    func testParseBlocksSplitsHeadingsBulletsCodeAndParagraphs() {
-        let blocks = MarkdownText(text: """
+    func testMarkdownSplitsHeadingsListsCodeAndParagraphs() {
+        let blocks = MarkdownStreamStore.blocks(for: """
         # Title
         ## Sub
         ### Deep
         - first
         * second
         some paragraph
-        """).parseBlocks()
+        """, key: nil)
 
-        guard case .heading(1, "Title") = blocks[0],
-              case .heading(2, "Sub") = blocks[1],
-              case .heading(3, "Deep") = blocks[2],
-              case .bullet("first") = blocks[3],
-              case .bullet("second") = blocks[4],
-              case .paragraph("some paragraph") = blocks[5]
+        guard case .heading(1, let h1) = blocks[0],
+              case .heading(2, _) = blocks[1],
+              case .heading(3, _) = blocks[2],
+              case .list(let list) = blocks[3],
+              case .paragraph(let paragraph) = blocks[4]
         else {
             return XCTFail("unexpected block order: \(blocks)")
         }
-        XCTAssertEqual(blocks.count, 6)
+        XCTAssertEqual(plain(h1), "Title")
+        XCTAssertEqual(list.items.count, 2)
+        XCTAssertEqual(plain(paragraph), "some paragraph")
+        XCTAssertEqual(blocks.count, 5)
     }
 
     @MainActor
-    func testParseBlocksKeepsFencedCodeAndClosesUnterminatedFence() {
-        let closed = MarkdownText(text: """
+    func testMarkdownKeepsFencedCodeAndClosesUnterminatedFence() {
+        let closed = MarkdownStreamStore.blocks(for: """
         ```swift
         let x = 1
         ```
         after
-        """).parseBlocks()
-        guard case .code("let x = 1") = closed[0],
-              case .paragraph("after") = closed[1]
+        """, key: nil)
+        guard case .code(let language, let body) = closed[0],
+              case .paragraph = closed[1]
         else {
             return XCTFail("unexpected closed-fence blocks: \(closed)")
         }
+        XCTAssertEqual(language, "swift")
+        XCTAssertEqual(body, "let x = 1")
 
-        let unterminated = MarkdownText(text: "```\nhalf open").parseBlocks()
+        let unterminated = MarkdownStreamStore.blocks(for: "```\nhalf open", key: nil)
         XCTAssertEqual(unterminated.count, 1)
-        guard case .code("half open") = unterminated[0] else {
+        guard case .code(nil, let half) = unterminated[0] else {
             return XCTFail("unterminated fence lost its code: \(unterminated)")
         }
+        XCTAssertEqual(half, "half open")
     }
 
     // MARK: - ChatLine.hasDisplayableContent
