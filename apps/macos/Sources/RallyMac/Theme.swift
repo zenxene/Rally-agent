@@ -49,7 +49,8 @@ struct RallyTheme: Equatable {
     let onWarnContainer: Color
 
     static func preset(_ id: String, dark: Bool) -> RallyTheme {
-        table["\(id)-\(dark ? "dark" : "light")"] ?? table["mist-light"]!
+        table["\(id)-\(dark ? "dark" : "light")"]
+            ?? table["mist-\(dark ? "dark" : "light")"]!
     }
 
     private static let table: [String: RallyTheme] = [

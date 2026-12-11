@@ -1,0 +1,205 @@
+import XCTest
+import SwiftUI
+@testable import RallyMac
+
+/// Unit tests for the pure logic the chat, terminal, browser and theme
+/// surfaces depend on. Each group anchors a shipped behaviour:
+/// - blank-bubble filtering (ChatLine.hasDisplayableContent)
+/// - terminal escape stripping (TerminalViewModel.stripANSI)
+/// - markdown block splitting (MarkdownText.parseBlocks)
+/// - address-bar normalisation (BrowserModel.normalise)
+/// - RPC payload round-trips (JSONValue + typed ChatLine decoding)
+/// - custom seed theme resolution (CustomSeed)
+final class RallyMacTests: XCTestCase {
+
+    // MARK: - TerminalViewModel.stripANSI
+
+    @MainActor
+    func testStripANSIRemovesCSIAndOSCSegments() {
+        XCTAssertEqual(
+            TerminalViewModel.stripANSI("\u{1B}[31mred\u{1B}[0m plain"),
+            "red plain")
+        XCTAssertEqual(
+            TerminalViewModel.stripANSI("\u{1B}]0;window title\u{07}body"),
+            "body")
+        // A lone ESC at the end of the chunk is dropped, not kept as garbage.
+        XCTAssertEqual(TerminalViewModel.stripANSI("ok\u{1B}"), "ok")
+    }
+
+    @MainActor
+    func testStripANSINormalizesLineEndingsBackspaceAndBell() {
+        XCTAssertEqual(TerminalViewModel.stripANSI("a\r\nb\rc"), "a\nb\nc")
+        XCTAssertEqual(TerminalViewModel.stripANSI("ab\u{08}c"), "ac")
+        XCTAssertEqual(TerminalViewModel.stripANSI("ding\u{07}"), "ding")
+        XCTAssertEqual(TerminalViewModel.stripANSI("plain text"), "plain text")
+    }
+
+    // MARK: - MarkdownText.parseBlocks
+
+    @MainActor
+    func testParseBlocksSplitsHeadingsBulletsCodeAndParagraphs() {
+        let blocks = MarkdownText(text: """
+        # Title
+        ## Sub
+        ### Deep
+        - first
+        * second
+        some paragraph
+        """).parseBlocks()
+
+        guard case .heading(1, "Title") = blocks[0],
+              case .heading(2, "Sub") = blocks[1],
+              case .heading(3, "Deep") = blocks[2],
+              case .bullet("first") = blocks[3],
+              case .bullet("second") = blocks[4],
+              case .paragraph("some paragraph") = blocks[5]
+        else {
+            return XCTFail("unexpected block order: \(blocks)")
+        }
+        XCTAssertEqual(blocks.count, 6)
+    }
+
+    @MainActor
+    func testParseBlocksKeepsFencedCodeAndClosesUnterminatedFence() {
+        let closed = MarkdownText(text: """
+        ```swift
+        let x = 1
+        ```
+        after
+        """).parseBlocks()
+        guard case .code("let x = 1") = closed[0],
+              case .paragraph("after") = closed[1]
+        else {
+            return XCTFail("unexpected closed-fence blocks: \(closed)")
+        }
+
+        let unterminated = MarkdownText(text: "```\nhalf open").parseBlocks()
+        XCTAssertEqual(unterminated.count, 1)
+        guard case .code("half open") = unterminated[0] else {
+            return XCTFail("unterminated fence lost its code: \(unterminated)")
+        }
+    }
+
+    // MARK: - ChatLine.hasDisplayableContent
+
+    private func line(text: String,
+                      blocks: [AssistantBlock]? = nil,
+                      toolCalls: [ToolCall]? = nil) -> ChatLine {
+        ChatLine(id: "m1", role: "assistant", text: text, at: 0,
+                 streaming: false, taskRef: nil, blocks: blocks, toolCalls: toolCalls)
+    }
+
+    func testHasDisplayableContentFiltersEmptyShellMessages() {
+        // No text, no blocks: the blank bubble this filter exists to remove.
+        XCTAssertFalse(line(text: "").hasDisplayableContent)
+        XCTAssertFalse(line(text: "   \n ").hasDisplayableContent)
+        XCTAssertTrue(line(text: "hello").hasDisplayableContent)
+    }
+
+    func testHasDisplayableContentAcceptsRenderableBlocksOnly() {
+        let thinking = [AssistantBlock(type: "thinking", text: "hmm", toolCallId: nil)]
+        XCTAssertTrue(line(text: "", blocks: thinking).hasDisplayableContent)
+
+        let blankThinking = [AssistantBlock(type: "thinking", text: "  ", toolCallId: nil)]
+        XCTAssertFalse(line(text: "", blocks: blankThinking).hasDisplayableContent)
+
+        // A tool block only renders when its call id resolves.
+        let call = ToolCall(id: "c1", name: "read", input: "{}",
+                            status: "ok", startedAt: 0, endedAt: 1, output: nil)
+        let tool = [AssistantBlock(type: "tool", text: nil, toolCallId: "c1")]
+        XCTAssertTrue(line(text: "", blocks: tool, toolCalls: [call]).hasDisplayableContent)
+
+        let orphanTool = [AssistantBlock(type: "tool", text: nil, toolCallId: "gone")]
+        XCTAssertFalse(line(text: "", blocks: orphanTool, toolCalls: [call]).hasDisplayableContent)
+    }
+
+    // MARK: - BrowserModel.normalise
+
+    @MainActor
+    func testNormaliseAcceptsURLsLocalServicesBareDomainsAndSearch() {
+        XCTAssertEqual(BrowserModel.normalise("https://example.com/a"),
+                       URL(string: "https://example.com/a"))
+        XCTAssertEqual(BrowserModel.normalise("localhost:3000"),
+                       URL(string: "http://localhost:3000"))
+        XCTAssertEqual(BrowserModel.normalise("127.0.0.1:8080"),
+                       URL(string: "http://127.0.0.1:8080"))
+        XCTAssertEqual(BrowserModel.normalise("example.com"),
+                       URL(string: "https://example.com"))
+        // Anything else is a web search, percent-encoded.
+        XCTAssertEqual(BrowserModel.normalise("hello world"),
+                       URL(string: "https://www.bing.com/search?q=hello%20world"))
+        XCTAssertNil(BrowserModel.normalise(""))
+        XCTAssertNil(BrowserModel.normalise("   "))
+    }
+
+    // MARK: - JSONValue round-trip and typed decoding
+
+    func testJSONValueRoundTripPreservesStructure() throws {
+        let value: JSONValue = .object([
+            "s": .string("x"),
+            "n": .number(42),
+            "b": .bool(true),
+            "nil": .null,
+            "a": .array([.number(1), .string("two"), .bool(false)]),
+            "o": .object(["nested": .string("deep")]),
+        ])
+        let data = try JSONEncoder().encode(value)
+        let back = try JSONDecoder().decode(JSONValue.self, from: data)
+        XCTAssertEqual(back, value)
+        XCTAssertEqual(back["s"]?.stringValue, "x")
+        guard case .array(let items)? = back["a"] else {
+            return XCTFail("array branch lost: \(back)")
+        }
+        XCTAssertEqual(items[1].stringValue, "two")
+        XCTAssertEqual(back["missing"], nil)
+    }
+
+    func testJSONValueDecodesTypedChatLineContract() throws {
+        // The sidecar payload shape from src/shared/ipc.ts, including the
+        // optional blocks/toolCalls fields whose loss caused blank bubbles.
+        let raw = """
+        {"id":"m1","role":"assistant","text":"hi","at":1718000000000,
+         "streaming":false,
+         "blocks":[{"type":"text","text":"hi"},{"type":"tool","toolCallId":"c1"}],
+         "toolCalls":[{"id":"c1","name":"grep","input":"{}","status":"ok",
+                       "startedAt":1,"endedAt":2,"output":"done"}]}
+        """
+        let value = try JSONDecoder().decode(
+            JSONValue.self, from: Data(raw.utf8))
+        let line = try XCTUnwrap(value.decoded(ChatLine.self))
+        XCTAssertEqual(line.id, "m1")
+        XCTAssertEqual(line.blocks?.count, 2)
+        XCTAssertEqual(line.toolCalls?.first?.name, "grep")
+        XCTAssertEqual(line.taskRef, nil)
+        XCTAssertTrue(line.hasDisplayableContent)
+    }
+
+    // MARK: - CustomSeed
+
+    func testCustomSeedValidationRejectsMalformedHex() {
+        XCTAssertTrue(CustomSeed.isValid("#33658E"))
+        XCTAssertTrue(CustomSeed.isValid("#000000"))
+        XCTAssertFalse(CustomSeed.isValid("33658E"))   // missing #
+        XCTAssertFalse(CustomSeed.isValid("#33658"))   // too short
+        XCTAssertFalse(CustomSeed.isValid("#33658E0")) // too long
+        XCTAssertFalse(CustomSeed.isValid("#zzzzzz"))  // non-hex digits
+    }
+
+    func testResolvedThemeFallsBackToPresetOnInvalidSeed() {
+        // Invalid custom hex and unknown preset ids both land on mist, so a
+        // bad stored value can never blank the whole theme table.
+        XCTAssertEqual(
+            CustomSeed.resolvedTheme(presetID: "custom", customHex: "nope", dark: false),
+            RallyTheme.preset("mist", dark: false))
+        XCTAssertEqual(
+            RallyTheme.preset("does-not-exist", dark: true),
+            RallyTheme.preset("mist", dark: true))
+    }
+
+    func testCustomThemePinsSeedHexAsPrimaryContainer() {
+        let theme = try? XCTUnwrap(
+            CustomSeed.theme(customHex: "#FF0000", dark: false))
+        XCTAssertEqual(theme?.primaryContainer, Color(hex: "#FF0000"))
+        XCTAssertNil(CustomSeed.theme(customHex: "garbage", dark: false))
+    }
+}

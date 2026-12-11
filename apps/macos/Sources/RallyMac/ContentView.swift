@@ -1682,7 +1682,7 @@ struct MarkdownText: View {
     nonisolated let text: String
     var onSelection: (String?, CGRect?) -> Void = { _, _ in }
 
-    private enum Block {
+    enum Block {
         case paragraph(String)
         case heading(Int, String)
         case code(String)
@@ -1709,7 +1709,7 @@ struct MarkdownText: View {
         return parsed
     }
 
-    private func parseBlocks() -> [Block] {
+    func parseBlocks() -> [Block] {
         var result: [Block] = []
         var codeLines: [String] = []
         var inCode = false

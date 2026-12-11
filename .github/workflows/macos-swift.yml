@@ -36,6 +36,12 @@ jobs:
             cross: true
     steps:
       - uses: actions/checkout@v4
+      # Pure-logic tests need no sidecar bundle; run them first so a
+      # regression fails fast. Skipped on the cross job (cannot run the
+      # arm64 test binary on the Intel pool), same as the smoke test.
+      - name: Unit tests
+        if: matrix.cross != true
+        run: swift test --package-path apps/macos
       - uses: actions/setup-node@v4
         with:
           node-version: 24.11.1

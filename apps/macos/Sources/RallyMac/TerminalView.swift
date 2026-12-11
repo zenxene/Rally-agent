@@ -332,15 +332,12 @@ final class TerminalViewModel: ObservableObject {
                     }
                     index = cursor
                 }
-            case "\r":
-                let next = text.index(after: index)
-                if next < text.endIndex, text[next] == "\n" {
-                    result.append("\n")
-                    index = text.index(after: next)
-                } else {
-                    result.append("\n")
-                    index = next
-                }
+            case "\r\n":  // one Character in Swift; normalize like a lone CR
+                result.append("\n")
+                index = text.index(after: index)
+            case "\r":  // a CR followed by LF never reaches here (one grapheme)
+                result.append("\n")
+                index = text.index(after: index)
             case "\u{08}":  // backspace
                 if !result.isEmpty, result.last != "\n" { result.removeLast() }
                 index = text.index(after: index)
