@@ -1,4 +1,5 @@
 import { IpcChannel, IpcEvent, type RallyPaths } from "../shared/ipc.ts";
+import { PublicError } from "./cloud/http.ts";
 import type { FetchModelsInput, ProviderEntry, SelectModelInput } from "../shared/models.ts";
 import type { Supervisor } from "./supervisor/index.ts";
 import type { WorkspacePatch } from "../shared/workspace.ts";
@@ -156,7 +157,9 @@ export function businessHandlers(
 		[IpcChannel.tasksDetail]: (taskId: unknown) => {
 			if (typeof taskId !== "string") throw new Error("无效任务编号");
 			const task = supervisor.store.get(taskId);
-			if (!task) throw new Error("任务不存在或已删除");
+			// Public 404 so sidecar clients (failure() masks plain Error
+			// messages) can tell a deleted task from a runtime failure.
+			if (!task) throw new PublicError("任务不存在或已删除", 404);
 			return supervisor.store.view(task);
 		},
 		[IpcChannel.tasksApprove]: (taskId: unknown) => supervisor.approve(String(taskId)),

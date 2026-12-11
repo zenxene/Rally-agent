@@ -39,6 +39,16 @@ final class SidecarManager: ObservableObject {
     /// active selection. Provider secrets stay in the runtime.
     @Published private(set) var modelsState: ModelsState?
     @Published private(set) var lastError: String?
+    /// Event-stream health: false while the long-poll loop is retrying
+    /// after a failure. The sidecar process can stay alive (phase stays
+    /// `.running`) while events stop flowing, so the UI needs this to tell
+    /// "connected but silent" from "receiving events".
+    @Published private(set) var eventsHealthy: Bool = true
+    /// Last `sessions:list` refresh failure; nil while healthy and when an
+    /// older sidecar simply lacks the channel.
+    @Published private(set) var sessionsError: String?
+    /// Last `models:state` refresh failure; same compatibility rule.
+    @Published private(set) var modelsError: String?
 
     /// Extra event subscribers (terminal, services, …) keyed by token.
     /// Handlers run on the main actor, in subscription order per channel.
@@ -140,16 +150,34 @@ final class SidecarManager: ObservableObject {
 
     /// Pull the history-conversation list (`sessions:list`, sidecar-only).
     /// Failure is non-fatal: an older sidecar without the channel leaves
-    /// the previous list in place instead of breaking refresh().
+    /// the previous list in place instead of breaking refresh(). A real
+    /// failure (channel present but call failed) is no longer silent — it
+    /// sets `sessionsError` so the nav can show it.
     /// There is no switch-to-past-conversation channel in the runtime —
     /// the main agent owns exactly one live conversation and past ones
     /// are retained history only — so this list is display/search data,
     /// not a switcher, until the runtime grows that operation.
     func refreshSessions() async {
         guard let client else { return }
-        if let value = try? await client.rpc("sessions:list"),
-           let decoded = value.decoded([SessionSummary].self) {
+        do {
+            let value = try await client.rpc("sessions:list")
+            guard let decoded = value.decoded([SessionSummary].self) else {
+                sessionsError = "历史会话数据格式异常"
+                return
+            }
             sessions = decoded
+            sessionsError = nil
+        } catch let error as RallyClientError {
+            // An older runtime without the channel answers the fixed
+            // "不支持此操作" (sidecar.ts PublicError); that is a
+            // compatibility no-op, not a failure.
+            if case .http(_, "不支持此操作") = error {
+                sessionsError = nil
+                return
+            }
+            sessionsError = error.localizedDescription
+        } catch {
+            sessionsError = error.localizedDescription
         }
     }
 
@@ -178,13 +206,27 @@ final class SidecarManager: ObservableObject {
         }
     }
 
-    /// Re-read `models:state`; best effort like refreshSessions, so an
-    /// older runtime without the channel leaves the previous list in place.
+    /// Re-read `models:state`; an older runtime without the channel leaves
+    /// the previous list in place, while a real failure sets `modelsError`
+    /// so the picker can say why the list is stale.
     func refreshModels() async {
         guard let client else { return }
-        if let value = try? await client.rpc("models:state"),
-           let decoded = value.decoded(ModelsState.self) {
+        do {
+            let value = try await client.rpc("models:state")
+            guard let decoded = value.decoded(ModelsState.self) else {
+                modelsError = "模型列表数据格式异常"
+                return
+            }
             modelsState = decoded
+            modelsError = nil
+        } catch let error as RallyClientError {
+            if case .http(_, "不支持此操作") = error {
+                modelsError = nil
+                return
+            }
+            modelsError = error.localizedDescription
+        } catch {
+            modelsError = error.localizedDescription
         }
     }
 
@@ -264,9 +306,23 @@ final class SidecarManager: ObservableObject {
         }
     }
 
-    func stopChat() async {
-        guard let client else { return }
-        _ = try? await client.rpc("chat:abort")
+    /// Abort the streaming reply. Returns false with lastError set when
+    /// the abort never reached the runtime, so the composer can show the
+    /// failure instead of leaving a spinner nobody can stop.
+    @discardableResult
+    func stopChat() async -> Bool {
+        guard let client else {
+            lastError = SidecarError.notRunning.localizedDescription
+            return false
+        }
+        do {
+            _ = try await client.rpc("chat:abort")
+            lastError = nil
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
     }
 
     /// New conversation (chat:newConversation, no args). Refresh after so
@@ -297,9 +353,24 @@ final class SidecarManager: ObservableObject {
         }
     }
 
-    func taskDetail(_ taskId: String) async -> TaskSummary? {
-        guard let client else { return nil }
-        return (try? await client.rpc("tasks:detail", args: [.string(taskId)]))?.decoded(TaskSummary.self)
+    func taskDetail(_ taskId: String) async -> TaskDetailResult {
+        guard let client else {
+            return .failed(SidecarError.notRunning.localizedDescription)
+        }
+        do {
+            let value = try await client.rpc("tasks:detail", args: [.string(taskId)])
+            guard let task = value.decoded(TaskSummary.self) else {
+                return .failed("任务数据格式异常")
+            }
+            return .found(task)
+        } catch let error as RallyClientError {
+            // The runtime answers a missing task with 404
+            // "任务不存在或已删除" (business.ts PublicError).
+            if case .http(404, _) = error { return .notFound }
+            return .failed(error.localizedDescription)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
     }
 
     func approveTask(_ taskId: String) async {
@@ -479,6 +550,7 @@ final class SidecarManager: ObservableObject {
             while !Task.isCancelled {
                 do {
                     let batch = try await client.events(epoch: epoch, seq: seq)
+                    self?.eventsHealthy = true
                     epoch = batch.epoch
                     seq = batch.seq
                     for event in batch.events {
@@ -486,6 +558,9 @@ final class SidecarManager: ObservableObject {
                     }
                 } catch {
                     if Task.isCancelled { return }
+                    // The process may still be alive: report the silent
+                    // stream instead of leaving the UI claiming "待命".
+                    self?.eventsHealthy = false
                     print("[sidecar] event stream interrupted: \(error.localizedDescription)")
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }

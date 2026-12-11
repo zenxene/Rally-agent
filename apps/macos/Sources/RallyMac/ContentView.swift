@@ -726,6 +726,9 @@ struct ChatPanelView: View {
     @State private var quotePills: [QuotePill] = []
     @State private var uploading = false
     @State private var uploadError: String?
+    /// Set when chat:abort fails, so a broken stop is visible instead of
+    /// leaving the reply streaming with no way to tell why.
+    @State private var stopError: String?
     /// The composer only stacks once the draft actually wraps at full
     /// width. A one-line draft keeps the original single-row shape, so
     /// nothing moves up before the text needs the room.
@@ -771,6 +774,16 @@ struct ChatPanelView: View {
             }
             if let uploadError {
                 Text(uploadError)
+                    .font(DesignTokens.fontCaptionPlus)
+                    .foregroundStyle(theme.onErrorContainer)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(theme.errorContainer)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusInner))
+                    .padding(.top, 8)
+            }
+            if let stopError {
+                Text(stopError)
                     .font(DesignTokens.fontCaptionPlus)
                     .foregroundStyle(theme.onErrorContainer)
                     .padding(.horizontal, 14)
@@ -1145,7 +1158,13 @@ struct ChatPanelView: View {
         let active = canSend || showStop
         return Button {
             if showStop {
-                Task { await sidecar.stopChat() }
+                Task {
+                    if await sidecar.stopChat() {
+                        stopError = nil
+                    } else {
+                        stopError = sidecar.lastError ?? "停止失败，请重试"
+                    }
+                }
             } else {
                 sendDraft()
             }
@@ -1235,6 +1254,7 @@ struct ChatPanelView: View {
     private func sendDraft() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSend, !uploading else { return }
+        stopError = nil
         let payload = messagePayload(text)
         let paths = attachments
         if paths.isEmpty {
@@ -1815,7 +1835,8 @@ struct PresenceCapsuleView: View {
         if running > 0 { return "工位 \(running) 项执行中" }
         let pending = tasks.filter { $0.needsApproval }.count
         if pending > 0 { return "\(pending) 项待你确认" }
-        return sidecar.isRunning ? "待命" : "未连接"
+        guard sidecar.isRunning else { return "未连接" }
+        return sidecar.eventsHealthy ? "待命" : "连接中断，重连中"
     }
 
     var body: some View {
@@ -1827,7 +1848,8 @@ struct PresenceCapsuleView: View {
                     .font(DesignTokens.fontLabel.weight(.medium))
                     .foregroundStyle(theme.onSurface)
                 Circle()
-                    .fill(sidecar.isRunning ? theme.ok : theme.error)
+                    .fill(!sidecar.isRunning ? theme.error
+                          : sidecar.eventsHealthy ? theme.ok : theme.warn)
                     .frame(width: 7, height: 7)
             }
             .padding(.horizontal, 12)
@@ -1998,7 +2020,8 @@ struct WorkstationView: View {
         let pending = tasks.filter { $0.needsApproval }.count
         if pending > 0 { return "\(pending) 项待你确认" }
         if running > 0 { return "\(running) 项任务执行中" }
-        return sidecar.isRunning ? "待命" : "未连接"
+        guard sidecar.isRunning else { return "未连接" }
+        return sidecar.eventsHealthy ? "待命" : "连接中断，重连中"
     }
 
     private func filterChip(_ id: String, _ title: String) -> some View {

@@ -370,6 +370,11 @@ struct TaskDetailView: View {
     let taskID: String
     @State private var detail: TaskSummary?
     @State private var actionError: String?
+    /// Reason the last tasks:detail call failed; shown instead of an
+    /// endless loading spinner (nil + detailMissing false = still loading).
+    @State private var detailError: String?
+    /// True when the runtime answered 404: the task is gone, not slow.
+    @State private var detailMissing = false
 
     /// The live board wins over the snapshot loaded on open. Using the
     /// snapshot first meant every later change (cancel, approval, finish)
@@ -426,6 +431,36 @@ struct TaskDetailView: View {
                             .lineSpacing(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                } else if detailMissing {
+                    VStack(spacing: DesignTokens.space3) {
+                        Image(systemName: "questionmark.circle")
+                            .font(.system(size: 28))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                        Text("任务不存在或已删除")
+                            .font(DesignTokens.fontBody.weight(.medium))
+                        Text("这个任务已经不在运行时里，可以从上方标签栏关闭此页。")
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+                } else if let detailError {
+                    VStack(spacing: DesignTokens.space3) {
+                        Text("任务详情加载失败")
+                            .font(DesignTokens.fontBody.weight(.medium))
+                            .foregroundStyle(theme.error)
+                        Text(detailError)
+                            .font(DesignTokens.fontCaption)
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .multilineTextAlignment(.center)
+                        Button("重试") {
+                            Task { await loadDetail() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
                 } else {
                     VStack(spacing: DesignTokens.space3) {
                         ProgressView()
@@ -441,7 +476,23 @@ struct TaskDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .task(id: taskID) {
-            detail = await sidecar.taskDetail(taskID)
+            await loadDetail()
+        }
+    }
+
+    /// Fetches tasks:detail and records which of the three outcomes it
+    /// was: found (rendered), notFound (404, task gone) or failed (show
+    /// the reason and offer a retry).
+    private func loadDetail() async {
+        detailError = nil
+        detailMissing = false
+        switch await sidecar.taskDetail(taskID) {
+        case .found(let task):
+            detail = task
+        case .notFound:
+            detailMissing = true
+        case .failed(let message):
+            detailError = message
         }
     }
 
@@ -486,7 +537,7 @@ struct TaskDetailView: View {
                         actionError = nil
                         await sidecar.approveTask(task.id)
                         if let error = sidecar.lastError { actionError = error }
-                        detail = await sidecar.taskDetail(task.id)
+                        await loadDetail()
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -498,13 +549,13 @@ struct TaskDetailView: View {
                         actionError = nil
                         await sidecar.cancelTask(task.id)
                         if let error = sidecar.lastError { actionError = error }
-                        detail = await sidecar.taskDetail(task.id)
+                        await loadDetail()
                     }
                 }
                 .buttonStyle(.bordered)
             }
             Button("刷新") {
-                Task { detail = await sidecar.taskDetail(task.id) }
+                Task { await loadDetail() }
             }
             .buttonStyle(.bordered)
             Button("在终端打开") {

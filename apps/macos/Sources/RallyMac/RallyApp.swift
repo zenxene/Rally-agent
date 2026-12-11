@@ -28,8 +28,10 @@ struct RallyApp: App {
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
 
-        MenuBarExtra("Rally", systemImage: sidecar.isRunning ? "bolt.fill" : "bolt.slash") {
-            Text(sidecar.isRunning ? "Rally 正在运行" : "Rally 未运行")
+        MenuBarExtra("Rally", systemImage: sidecar.isRunning && sidecar.eventsHealthy ? "bolt.fill" : "bolt.slash") {
+            Text(!sidecar.isRunning ? "Rally 未运行"
+                 : sidecar.eventsHealthy ? "Rally 正在运行"
+                 : "Rally 事件连接中断，重连中")
             Divider()
             Button("重新启动服务") {
                 sidecar.stop()

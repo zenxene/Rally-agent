@@ -168,6 +168,16 @@ struct TaskBoard: Decodable, Equatable {
     let autoApprove: Bool
 }
 
+/// Result of `tasks:detail`. The runtime answers a missing task with
+/// HTTP 404 "任务不存在或已删除" and any other failure with 400, so the
+/// detail view can separate "task gone" from "runtime unreachable"
+/// instead of spinning forever on both.
+enum TaskDetailResult {
+    case found(TaskSummary)
+    case notFound
+    case failed(String)
+}
+
 extension JSONValue {
     func decoded<T: Decodable>(_ type: T.Type) -> T? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
