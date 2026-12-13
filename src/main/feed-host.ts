@@ -19,7 +19,11 @@ import { FEED_REACTIONS, type FeedReaction, type FeedRunReportView, type FeedSta
 
 // 数据源配置先写常量，设置界面接上后改从配置读。两者都空时 run 直接跳过并在报告里说明，
 // 不硬凑内容。RSS 每项一个源（id 自取、url 是 feed 地址）；GitHub 是关注的 owner/repo 列表。
-const FEED_RSS_SOURCES: { id: string; url: string }[] = [];
+const FEED_RSS_SOURCES: { id: string; url: string }[] = [
+	{ id: "repo-of-the-day", url: "https://zenxene.github.io/repo-of-the-day/feed.xml" },
+	{ id: "blog-bilingual", url: "https://zenxene.github.io/repo-of-the-day/blog.xml" },
+	{ id: "skills-ranking", url: "https://zenxene.github.io/repo-of-the-day/skills.xml" },
+];
 const FEED_GITHUB_REPOS: string[] = [];
 
 /** 每日定时生成的本地时刻（时）。错过（如关机）时下次启动补跑一轮，合并成一篇。 */
