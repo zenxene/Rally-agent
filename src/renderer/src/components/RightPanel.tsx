@@ -8,12 +8,13 @@ import { File } from "lucide-react";
 import { ResourceView } from "./Attachments";
 import { Critter } from "./brand";
 import { useEffect, useState } from "react";
-import { ArrowLeft, Cable, Plus, X, Globe, SquareTerminal, IdCard, ChevronRight, PanelRightClose } from "lucide-react";
+import { ArrowLeft, Cable, Plus, X, Globe, Newspaper, SquareTerminal, IdCard, ChevronRight, PanelRightClose } from "lucide-react";
 import type { Tab } from "../store";
 import { useApp } from "../store";
 import type { Task } from "../data";
 import { cn } from "../utils/cn";
 import { ConnectionsView } from "./ConnectionsView";
+import { FeedView } from "./FeedView";
 import { Workstation } from "./Workstation";
 import { TaskView } from "./TaskView";
 import { BrowserView } from "./BrowserView";
@@ -27,6 +28,7 @@ export const KIND_META = {
   browser: { icon: Globe, title: "浏览器", desc: "打开网页或本地 http 服务进行预览", key: "Ctrl+2" },
   terminal: { icon: SquareTerminal, title: "终端", desc: "在工作区中运行命令", key: "Ctrl+3" },
   connections: { icon: Cable, title: "连接", desc: "飞书等外部应用", key: "Ctrl+4" },
+  feed: { icon: Newspaper, title: "Feed", desc: "按关注简报整理的每日更新", key: "Ctrl+5" },
 } as const;
 
 type NewKind = keyof typeof KIND_META;
@@ -178,6 +180,7 @@ export function RightPanel({
             <div key={t.id} className={cn("absolute inset-0", t.id !== active && "hidden")}>
               {t.kind === "workstation" && <Workstation tasks={tasks} visible={visible && t.id === active && !drawer} />}
               {t.kind === "connections" && <ConnectionsView visible={visible && t.id === active} />}
+              {t.kind === "feed" && <FeedView visible={visible && t.id === active} />}
               {t.kind === "resource" && t.resource && <ResourceView resource={t.resource} visible={visible && t.id === active} />}
               {t.kind === "task" && task && <TaskView task={task} onMention={onMention} visible={taskVisible && t.id === active && !drawer} />}
               {t.kind === "browser" && <BrowserView id={t.id} visible={visible && t.id === active && !drawer} initialUrl={t.url} onTitle={(s) => renameTab(t.id, s)} />}

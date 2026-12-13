@@ -19,6 +19,7 @@ import { TerminalManager } from "./terminal.ts";
 import type { TaskNotifications } from "./notifications.ts";
 import type { IdentityState } from "../shared/identity.ts";
 import { readAvatar } from "./identity-avatar.ts";
+import { FeedHost } from "./feed-host.ts";
 
 /** Register all IPC handlers. Call once after app ready. */
 export function registerIpc(paths: RallyPaths, supervisor: Supervisor, notifications?: TaskNotifications): () => Promise<void> {
@@ -29,6 +30,8 @@ export function registerIpc(paths: RallyPaths, supervisor: Supervisor, notificat
 		if (!taskId) return supervisor.workspace.base();
 		const task = supervisor.store.get(taskId); if (!task) throw new Error("TERMINAL_TASK_NOT_FOUND"); return task.cwd;
 	});
+	const feed = new FeedHost(paths.stateDir);
+	feed.start();
 	const channels: string[] = [];
 	const browserOwners = new Set<number>();
 	const pending = new Set<Promise<unknown>>();
@@ -44,6 +47,7 @@ export function registerIpc(paths: RallyPaths, supervisor: Supervisor, notificat
 			Promise.resolve().then(() => terminals.dispose()),
 			Promise.resolve().then(() => resourcePreview.close()),
 			downloads.close(),
+			feed.dispose(),
 		]).then(results => {
 			const failures = results.filter(result => result.status === "rejected");
 			if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Rally view cleanup failed");
@@ -107,6 +111,11 @@ export function registerIpc(paths: RallyPaths, supervisor: Supervisor, notificat
 		handle(IpcChannel.browserAction, (event, id: string, action: BrowserAction) => browser.action(browser.owner(event), id, action));
 		handle(IpcChannel.browserLayout, (event, layout: BrowserLayout) => browser.layout(browser.owner(event), layout));
 		handle(IpcChannel.browserClose, (event, id: string) => browser.close(browser.owner(event), id));
+		handle(IpcChannel.feedState, event => { browser.owner(event); return feed.state(); });
+		handle(IpcChannel.feedRun, event => { browser.owner(event); return feed.run("manual"); });
+		handle(IpcChannel.feedReact, (event, unitId: unknown, kind: unknown) => { browser.owner(event); return feed.react(unitId, kind); });
+		handle(IpcChannel.feedDelete, (event, unitId: unknown) => { browser.owner(event); return feed.delete(unitId); });
+		handle(IpcChannel.feedBrief, (event, text: unknown) => { browser.owner(event); return feed.updateBrief(text); });
 		const needsOwner = new Set<string>([IpcChannel.credentialsState, IpcChannel.credentialsSubmit, IpcChannel.credentialsCancel, IpcChannel.credentialsUpdate, IpcChannel.credentialsRemove, IpcChannel.credentialsReplace, IpcChannel.credentialsClearLogin, IpcChannel.qqMailState, IpcChannel.qqMailSave, IpcChannel.qqMailVerify, IpcChannel.qqMailDisconnect, IpcChannel.qqBotState, IpcChannel.qqBotSave, IpcChannel.qqBotRetry, IpcChannel.qqBotPair, IpcChannel.qqBotDisconnect, IpcChannel.feishuState, IpcChannel.feishuSave, IpcChannel.feishuRetry, IpcChannel.feishuPair, IpcChannel.feishuTools, IpcChannel.feishuDisconnect, IpcChannel.identityState, IpcChannel.identityInitialize, IpcChannel.identityUpdate, IpcChannel.identityResetAvatar, IpcChannel.roleWorkersState, IpcChannel.roleWorkersSave, IpcChannel.roleWorkersDelete, IpcChannel.roleWorkersAgentModels, IpcChannel.schedulesState, IpcChannel.schedulesUpdate, IpcChannel.mcpSaveServer, IpcChannel.mcpExposure, IpcChannel.gateDecide, IpcChannel.chatNewConversation, IpcChannel.tasksArchive, IpcChannel.tasksDelete]);
 		needsOwner.add(IpcChannel.connectorToolsState);
 		for (const channel of [IpcChannel.sshState, IpcChannel.sshSave, IpcChannel.sshVerify, IpcChannel.sshUpdate, IpcChannel.sshRemove]) needsOwner.add(channel);

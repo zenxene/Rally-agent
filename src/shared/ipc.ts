@@ -17,6 +17,7 @@ import type { SkillsState } from "./skills.ts";
 import type { ProjectTrustState } from "./trust.ts";
 import type { McpConfigurationState, McpExposure, McpRiskTier } from "./mcp.ts";
 import type { CoachSettings } from "./coach.ts";
+import type { FeedReaction, FeedRunReportView, FeedState } from "./feed.ts";
 import type { MemoryFileKey, MemoryState } from "./memory.ts";
 import type { ServicesState } from "./services.ts";
 import type { BrowserState, BrowserLayout, BrowserAction, BrowserEvent } from "./browser.ts";
@@ -145,6 +146,11 @@ export const IpcChannel = {
 	servicesStop: "services:stop",
 	coachState: "coach:state",
 	coachUpdate: "coach:update",
+	feedState: "feed:state",
+	feedRun: "feed:run",
+	feedReact: "feed:react",
+	feedDelete: "feed:delete",
+	feedBrief: "feed:brief",
 	userSeen: "user:seen",
 	memoryState: "memory:state",
 	memoryOpen: "memory:open",
@@ -428,6 +434,16 @@ export interface RallyApi {
 	};
 	services: { getState(): Promise<ServicesState>; stop(id: string): Promise<ServicesState>; onChange(listener: (state: ServicesState) => void): () => void };
 	coach: { getState(): Promise<CoachSettings>; update(patch: Partial<CoachSettings>): Promise<CoachSettings> };
+	feed: {
+		getState(): Promise<FeedState>;
+		/** 手动生成一轮；无数据源时跳过并在报告 errors 里说明。 */
+		run(): Promise<FeedRunReportView>;
+		react(unitId: string, kind: FeedReaction): Promise<FeedState>;
+		/** 墓碑删除：删了不回生。 */
+		delete(unitId: string): Promise<FeedState>;
+		/** 保存新 brief（版本+1），并在有数据源时顺带触发一轮生成。 */
+		updateBrief(text: string): Promise<FeedState>;
+	};
 	userSeen(): Promise<void>;
 	memory: { getState(): Promise<MemoryState>; open(file?: MemoryFileKey): Promise<void> };
 	gates: { decide(id: string, decision: "allow" | "deny"): Promise<TaskBoard> };

@@ -122,7 +122,7 @@ export const modelLabel = (v: string, fallback = "未设置模型") => (v ? v.sp
 
 /* ------------------------------------------------------------------ */
 
-export type TabKind = "workstation" | "browser" | "terminal" | "connections" | "task" | "resource" | "agent-browser";
+export type TabKind = "workstation" | "browser" | "terminal" | "connections" | "feed" | "task" | "resource" | "agent-browser";
 export interface Tab {
 	resource?: ResourceRef;
   id: string;

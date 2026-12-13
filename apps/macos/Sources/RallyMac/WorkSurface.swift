@@ -30,6 +30,8 @@ enum WorkSurfaceRegistry {
                            singleton: false, milestone: ""),
         WorkToolDescriptor(id: "connections", title: "连接", icon: "cable.connector",
                            singleton: true, milestone: ""),
+        WorkToolDescriptor(id: "feed", title: "Feed", icon: "newspaper",
+                           singleton: true, milestone: ""),
         WorkToolDescriptor(id: "browser", title: "浏览器", icon: "globe",
                            singleton: true, milestone: ""),
         WorkToolDescriptor(id: "terminal", title: "终端", icon: "terminal",
@@ -312,7 +314,7 @@ struct WorkSurfaceView<Overview: View>: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("打开连接、浏览器、终端或最近任务")
+        .help("打开连接、Feed、浏览器、终端或最近任务")
     }
 
     @ViewBuilder
@@ -326,6 +328,8 @@ struct WorkSurfaceView<Overview: View>: View {
             }
         case "connections":
             ConnectionsView(isActive: store.activeID == tab.id)
+        case "feed":
+            FeedView()
         case "browser":
             BrowserView()
         case "terminal":
