@@ -111,9 +111,9 @@ enum CustomSeed {
 
         return RallyTheme(
             primary: chromatic(base.primary),
-            onPrimary: tinted(base.onPrimary),
+            onPrimary: bestForeground(on: chromatic(base.primary)),
             primaryContainer: Color(hex: customHex),
-            onPrimaryContainer: tinted(base.onPrimaryContainer),
+            onPrimaryContainer: bestForeground(on: Color(hex: customHex)),
             primaryFixed: tinted(base.primaryFixed),
             primaryFixedDim: tinted(base.primaryFixedDim),
             onPrimaryFixed: tinted(base.onPrimaryFixed),
@@ -156,6 +156,37 @@ enum CustomSeed {
     }
 
     // MARK: - Color math (HSV; hues are turns in 0...1)
+
+    /// WCAG 2.1 contrast ratio between two opaque sRGB colors.
+    /// `1...21`; 4.5 is the normal-text threshold used by the audit.
+    static func contrastRatio(_ foreground: Color, on background: Color) -> Double {
+        guard let fg = NSColor(foreground).usingColorSpace(.sRGB),
+              let bg = NSColor(background).usingColorSpace(.sRGB) else { return 1 }
+        let lighter = max(luminance(fg), luminance(bg))
+        let darker = min(luminance(fg), luminance(bg))
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// Pick black or white for a surface whose seed can be any hex.
+    /// The maximum of the two WCAG ratios is always at least ~4.5, so
+    /// this keeps `onPrimaryContainer` readable where the old tinted
+    /// foreground could fall to 1.01:1 on bright seeds.
+    private static func bestForeground(on background: Color) -> Color {
+        let black = Color.black
+        let white = Color.white
+        return contrastRatio(black, on: background) >= contrastRatio(white, on: background)
+            ? black : white
+    }
+
+    private static func luminance(_ color: NSColor) -> Double {
+        func channel(_ value: CGFloat) -> Double {
+            let v = Double(value)
+            return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(color.redComponent)
+            + 0.7152 * channel(color.greenComponent)
+            + 0.0722 * channel(color.blueComponent)
+    }
 
     private struct RGB {
         let red: Double

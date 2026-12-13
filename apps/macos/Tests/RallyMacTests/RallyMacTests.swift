@@ -220,4 +220,49 @@ final class RallyMacTests: XCTestCase {
         XCTAssertEqual(theme?.primaryContainer, Color(hex: "#FF0000"))
         XCTAssertNil(CustomSeed.theme(customHex: "garbage", dark: false))
     }
+
+    func testCustomThemeKeepsPrimaryContainerTextReadable() throws {
+        // These are the exact seeds that failed the audit at 1.01:1,
+        // 1.36:1 and 2.94:1 with the old tinted foreground.
+        for hex in ["#00FF00", "#FFFFFF", "#FF0000", "#000000", "#33658E"] {
+            let theme = try XCTUnwrap(CustomSeed.theme(customHex: hex, dark: false))
+            let ratio = CustomSeed.contrastRatio(theme.onPrimaryContainer,
+                                                 on: theme.primaryContainer)
+            XCTAssertGreaterThanOrEqual(
+                ratio, 4.5,
+                "\(hex) primaryContainer contrast is \(ratio):1")
+        }
+    }
+
+    func testCustomThemeKeepsPrimaryButtonTextReadable() throws {
+        for hex in ["#00FF00", "#FFFFFF", "#FF0000", "#000000"] {
+            let theme = try XCTUnwrap(CustomSeed.theme(customHex: hex, dark: true))
+            let ratio = CustomSeed.contrastRatio(theme.onPrimary, on: theme.primary)
+            XCTAssertGreaterThanOrEqual(
+                ratio, 4.5,
+                "\(hex) primary button contrast is \(ratio):1")
+        }
+    }
+
+    // MARK: - Window and polling policy
+
+    func testWindowMetricsKeepThreeColumnMinimum() {
+        XCTAssertEqual(WindowMetrics.defaultWidth, 1280)
+        XCTAssertEqual(WindowMetrics.defaultHeight, 820)
+        XCTAssertGreaterThanOrEqual(WindowMetrics.minWidth, 1080)
+        XCTAssertGreaterThanOrEqual(WindowMetrics.minHeight, 680)
+        XCTAssertLessThan(WindowMetrics.trafficLightReserveFullScreen,
+                          WindowMetrics.trafficLightReserve)
+    }
+
+    func testConnectionsPollOnlyWhenVisibleAndForeground() {
+        XCTAssertTrue(ConnectionsPolling.shouldPoll(isActive: true,
+                                                    sceneActive: true))
+        XCTAssertFalse(ConnectionsPolling.shouldPoll(isActive: false,
+                                                     sceneActive: true))
+        XCTAssertFalse(ConnectionsPolling.shouldPoll(isActive: true,
+                                                     sceneActive: false))
+        XCTAssertFalse(ConnectionsPolling.shouldPoll(isActive: false,
+                                                     sceneActive: false))
+    }
 }

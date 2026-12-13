@@ -2,6 +2,15 @@ import SwiftUI
 import AppKit
 import Security
 
+extension Notification.Name {
+    /// Posted by AppDelegate whenever the window enters or leaves full
+    /// screen; the title bar collapses its traffic-light reserve.
+    static let rallyFullScreenChanged = Notification.Name("RallyFullScreenChanged")
+    static let rallyToggleSidebar = Notification.Name("RallyToggleSidebar")
+    static let rallyToggleRightPanel = Notification.Name("RallyToggleRightPanel")
+    static let rallyOpenSearch = Notification.Name("RallyOpenSearch")
+}
+
 @main
 struct RallyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -19,14 +28,55 @@ struct RallyApp: App {
         WindowGroup("Rally") {
             ContentView()
                 .environmentObject(sidecar)
-                .frame(minWidth: 980, minHeight: 600)
+                .frame(minWidth: WindowMetrics.minWidth,
+                       minHeight: WindowMetrics.minHeight)
                 .task {
                     appDelegate.sidecar = sidecar
                     sidecar.start()
                 }
         }
+        .defaultSize(width: WindowMetrics.defaultWidth,
+                     height: WindowMetrics.defaultHeight)
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("新建对话") {
+                    Task { await sidecar.newConversation() }
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            CommandMenu("对话") {
+                Button("整理上下文") {
+                    appDelegate.confirmCompact(sidecar)
+                }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+            }
+            CommandMenu("视图") {
+                Button("折叠/展开左侧栏") {
+                    NotificationCenter.default.post(name: .rallyToggleSidebar, object: nil)
+                }
+                .keyboardShortcut("b", modifiers: .command)
+                Button("打开/收起右侧栏") {
+                    NotificationCenter.default.post(name: .rallyToggleRightPanel, object: nil)
+                }
+                .keyboardShortcut("b", modifiers: [.command, .option])
+                Button("搜索对话") {
+                    NotificationCenter.default.post(name: .rallyOpenSearch, object: nil)
+                }
+                .keyboardShortcut("k", modifiers: .command)
+            }
+            CommandGroup(replacing: .help) {
+                Button("Rally 帮助") {
+                    appDelegate.showHelp()
+                }
+            }
+        }
+
+        Settings {
+            SettingsWindowView()
+                .environmentObject(sidecar)
+        }
 
         MenuBarExtra("Rally", systemImage: sidecar.isRunning && sidecar.eventsHealthy ? "bolt.fill" : "bolt.slash") {
             Text(!sidecar.isRunning ? "Rally 未运行"
@@ -34,8 +84,7 @@ struct RallyApp: App {
                  : "Rally 事件连接中断，重连中")
             Divider()
             Button("重新启动服务") {
-                sidecar.stop()
-                sidecar.start()
+                sidecar.retry()
             }
             Button("退出 Rally") {
                 sidecar.stop()
@@ -49,19 +98,53 @@ struct RallyApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var sidecar: SidecarManager?
     private var observers: [NSObjectProtocol] = []
+    private var lastFullScreen: Bool?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // A second instance must not start a second sidecar: both open the
+        // same state directory, the newcomer fails with
+        // STATE_DIRECTORY_LOCKED ("database is locked"), and after five
+        // restarts the window stays on 未连接 with no models or sessions.
+        // Hand over to the instance that already owns it instead.
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        var runningShells: [NSRunningApplication] = []
+        if let bundleID = Bundle.main.bundleIdentifier {
+            runningShells += NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        }
+        // The Electron shell has a different bundle id but shares
+        // ~/.rally/state. Detect it too instead of letting the Swift shell
+        // fail with a state-lock error the user cannot act on.
+        runningShells += NSRunningApplication.runningApplications(
+            withBundleIdentifier: "dev.rally.app")
+        let other = runningShells.first {
+            $0.processIdentifier != selfPID && !$0.isTerminated && $0.isFinishedLaunching
+        }
+        guard let other else { return }
+        other.activate(options: [.activateAllWindows])
+        let alert = NSAlert()
+        alert.messageText = "Rally 已经在运行"
+        alert.informativeText = "为避免两个壳同时占用同一个状态目录，本次启动已退出。"
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+        exit(0)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Keep the traffic lights coaxial with the SwiftUI top bar for the
         // window's whole life: resize, fullscreen, key/main and appearance
         // changes all re-sync from DesignTokens.barHeight (single source).
         let names: [NSNotification.Name] = [
+            NSWindow.willEnterFullScreenNotification,
+            NSWindow.willExitFullScreenNotification,
             NSWindow.didBecomeKeyNotification,
             NSWindow.didBecomeMainNotification,
+            NSWindow.didResignKeyNotification,
             NSWindow.didResizeNotification,
             NSWindow.didEnterFullScreenNotification,
             NSWindow.didExitFullScreenNotification,
             NSWindow.didUpdateNotification,
             NSApplication.didBecomeActiveNotification,
+            NSApplication.didChangeScreenParametersNotification,
         ]
         for name in names {
             let observer = NotificationCenter.default.addObserver(
@@ -83,7 +166,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             observers.append(observer)
         }
+        // System appearance changes are delivered on the distributed
+        // center, not the app's own notification center.
+        let appearance = DistributedNotificationCenter.default.addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.syncAllWindows() }
+        }
+        observers.append(appearance)
         syncAllWindows()
+    }
+
+    func showHelp() {
+        let alert = NSAlert()
+        alert.messageText = "Rally 快捷键"
+        alert.informativeText = """
+        ⌘N  新建对话
+        ⇧⌘K 整理上下文
+        ⌘K  搜索对话
+        ⌘B  折叠/展开左侧栏
+        ⌥⌘B 打开/收起右侧栏
+        ⌘,  设置
+        """
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+
+    func confirmCompact(_ sidecar: SidecarManager) {
+        let alert = NSAlert()
+        alert.messageText = "整理上下文？"
+        alert.informativeText = "运行时会压缩当前对话的上下文，已经写出的消息不会删除，但它不可撤销。"
+        alert.addButton(withTitle: "整理")
+        alert.addButton(withTitle: "取消")
+        alert.alertStyle = .warning
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task { await sidecar.compactChat() }
     }
 
     private func syncAllWindows() {
@@ -99,6 +217,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// system relayout; the equality guards keep it from looping.
     private func syncTrafficLights(_ window: NSWindow) {
         guard window.styleMask.contains(.titled) else { return }
+        let fullScreen = window.styleMask.contains(.fullScreen)
+        // Only the main WindowGroup drives the title bar's full-screen
+        // reserve; the Settings window must not flip it.
+        if window.title.hasPrefix("Rally"), lastFullScreen != fullScreen {
+            lastFullScreen = fullScreen
+            NotificationCenter.default.post(name: .rallyFullScreenChanged,
+                                            object: fullScreen)
+        }
+        // In full screen the traffic lights are hidden; resizing their
+        // container would fight AppKit's own full-screen layout.
+        if fullScreen { return }
+        if !window.isMovableByWindowBackground {
+            // The hidden title bar removes the only drag handle; blank
+            // title-bar space must still move the window.
+            window.isMovableByWindowBackground = true
+        }
         if !window.titlebarAppearsTransparent {
             window.titlebarAppearsTransparent = true
         }

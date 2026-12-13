@@ -28,7 +28,13 @@ else
   BIN="$(swift build -c release --show-bin-path)/RallyMac"
 fi
 
-rm -rf "$APP"
+if [ -e "$APP" ]; then
+  # Project rule: no rm. Move the previous bundle into a timestamped
+  # backup so a failed build never destroys the last runnable app.
+  BACKUP_DIR="$OUT/.backup"
+  mkdir -p "$BACKUP_DIR"
+  mv "$APP" "$BACKUP_DIR/Rally.app.$(date +%Y%m%d-%H%M%S)"
+fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/RallyMac"
 cp Resources/Info.plist "$APP/Contents/Info.plist"

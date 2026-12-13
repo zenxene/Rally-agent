@@ -59,6 +59,7 @@ final class SidecarManager: ObservableObject {
     private var client: RallyClient?
     private var eventTask: Task<Void, Never>?
     private var restartTask: Task<Void, Never>?
+    private var handshakeTask: Task<Void, Never>?
     private var restartAttempt = 0
     private var shuttingDown = false
     private var stdoutBuffer = Data()
@@ -79,14 +80,47 @@ final class SidecarManager: ObservableObject {
         phase = restartAttempt == 0 ? .starting : .restarting(attempt: restartAttempt)
         do {
             try launch()
+            startHandshakeWatchdog()
         } catch {
             lastError = error.localizedDescription
             scheduleRestart()
         }
     }
 
+    /// Manual recovery for a failed/starting sidecar. Keeps the existing
+    /// restart budget reset so the retry is a fresh attempt, not attempt 6.
+    func retry() {
+        stop()
+        restartAttempt = 0
+        shuttingDown = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.start()
+        }
+    }
+
+    func clearLastError() {
+        lastError = nil
+    }
+
+    private func startHandshakeWatchdog() {
+        handshakeTask?.cancel()
+        handshakeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, let self, self.client == nil else { return }
+            let message = "sidecar 启动超时（15 秒内没有返回握手信息）"
+            self.lastError = message
+            self.phase = .failed(message)
+            self.shuttingDown = true
+            if let process = self.process, process.isRunning {
+                process.terminate()
+            }
+        }
+    }
+
     func stop() {
         shuttingDown = true
+        handshakeTask?.cancel()
+        handshakeTask = nil
         restartTask?.cancel()
         eventTask?.cancel()
         // Closing stdin is the sidecar's graceful-shutdown signal; SIGTERM is
@@ -328,7 +362,10 @@ final class SidecarManager: ObservableObject {
     /// New conversation (chat:newConversation, no args). Refresh after so
     /// the UI reflects the cleared state even if the event is missed.
     func newConversation() async {
-        guard let client else { return }
+        guard let client else {
+            lastError = SidecarError.notRunning.localizedDescription
+            return
+        }
         do {
             _ = try await client.rpc("chat:newConversation")
             chatState = try await client.rpc("chat:state").decoded(ChatState.self)
@@ -342,7 +379,10 @@ final class SidecarManager: ObservableObject {
 
     /// Compact context without clearing (chat:reset, no args).
     func compactChat() async {
-        guard let client else { return }
+        guard let client else {
+            lastError = SidecarError.notRunning.localizedDescription
+            return
+        }
         do {
             _ = try await client.rpc("chat:reset")
             chatState = try await client.rpc("chat:state").decoded(ChatState.self)
@@ -382,7 +422,11 @@ final class SidecarManager: ObservableObject {
     }
 
     private func taskAction(_ channel: String, _ taskId: String) async {
-        guard let client else { return }
+        lastError = nil
+        guard let client else {
+            lastError = SidecarError.notRunning.localizedDescription
+            return
+        }
         do {
             let board = try await client.rpc(channel, args: [.string(taskId)])
             if let decoded = board.decoded(TaskBoard.self) { taskBoard = decoded }
@@ -393,9 +437,15 @@ final class SidecarManager: ObservableObject {
     }
 
     func updateIdentityName(_ name: String) async {
-        guard let client else { return }
+        guard let client else {
+            lastError = SidecarError.notRunning.localizedDescription
+            return
+        }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else {
+            lastError = "名字不能为空"
+            return
+        }
         do {
             identityState = try await client.rpc(
                 "identity:update", args: [.object(["name": .string(trimmed)])])
@@ -469,8 +519,14 @@ final class SidecarManager: ObservableObject {
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
             Task { @MainActor in print("[sidecar] \(text.trimmingCharacters(in: .whitespacesAndNewlines))") }
         }
-        process.terminationHandler = { [weak self] finished in
-            Task { @MainActor in self?.handleTermination(status: finished.terminationStatus) }
+        let launched = process
+        process.terminationHandler = { [weak self, weak launched] finished in
+            Task { @MainActor in
+                // A retry starts a new process before the old one finishes
+                // unwinding; the old handler must not clear the new state.
+                guard let self, self.process === launched else { return }
+                self.handleTermination(status: finished.terminationStatus)
+            }
         }
 
         try process.run()
@@ -495,6 +551,8 @@ final class SidecarManager: ObservableObject {
             if let handshake = try? JSONDecoder().decode(JSONValue.self, from: lineData),
                case .number(let port)? = handshake["port"],
                case .number(let pid)? = handshake["pid"] {
+                handshakeTask?.cancel()
+                handshakeTask = nil
                 phase = .running(port: Int(port), pid: Int32(pid))
                 restartAttempt = 0
                 client = RallyClient(
@@ -514,8 +572,13 @@ final class SidecarManager: ObservableObject {
         process = nil
         stdinPipe = nil
         client = nil
+        handshakeTask?.cancel()
+        handshakeTask = nil
         eventTask?.cancel()
         guard !shuttingDown else {
+            // A failed handshake already published the reason; do not
+            // overwrite it with a generic "stopped" state.
+            if case .failed = phase { return }
             phase = .stopped
             return
         }

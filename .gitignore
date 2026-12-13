@@ -36,3 +36,7 @@ packages/ai/src/providers/data/
 .claude
 # Local visual verification evidence
 /output/playwright/
+
+# Xcode 个人状态与 sidecar 组装产物（由 build:server → prune 重建，不入库）
+apps/macos/.swiftpm/
+sidecar-bundle/

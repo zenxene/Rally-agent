@@ -325,7 +325,7 @@ struct WorkSurfaceView<Overview: View>: View {
                 PlaceholderToolView(tool: WorkSurfaceRegistry.tool("task")!)
             }
         case "connections":
-            ConnectionsView()
+            ConnectionsView(isActive: store.activeID == tab.id)
         case "browser":
             BrowserView()
         case "terminal":
@@ -379,6 +379,7 @@ struct TaskDetailView: View {
     @State private var detailError: String?
     /// True when the runtime answered 404: the task is gone, not slow.
     @State private var detailMissing = false
+    @State private var confirmCancel = false
 
     /// The live board wins over the snapshot loaded on open. Using the
     /// snapshot first meant every later change (cancel, approval, finish)
@@ -482,6 +483,20 @@ struct TaskDetailView: View {
         .task(id: taskID) {
             await loadDetail()
         }
+        .confirmationDialog("取消任务？", isPresented: $confirmCancel,
+                            titleVisibility: .visible) {
+            Button("取消任务", role: .destructive) {
+                Task {
+                    actionError = nil
+                    await sidecar.cancelTask(taskID)
+                    actionError = sidecar.lastError
+                    await loadDetail()
+                }
+            }
+            Button("保留任务", role: .cancel) {}
+        } message: {
+            Text("运行中的任务会停止，已经产生的结果会保留；这个操作不可撤销。")
+        }
     }
 
     /// Fetches tasks:detail and records which of the three outcomes it
@@ -540,7 +555,7 @@ struct TaskDetailView: View {
                     Task {
                         actionError = nil
                         await sidecar.approveTask(task.id)
-                        if let error = sidecar.lastError { actionError = error }
+                        actionError = sidecar.lastError
                         await loadDetail()
                     }
                 }
@@ -549,12 +564,7 @@ struct TaskDetailView: View {
             if ["running", "queued", "pending_approval", "needs_gate", "needs_answer"]
                 .contains(task.status) {
                 Button("取消任务", role: .destructive) {
-                    Task {
-                        actionError = nil
-                        await sidecar.cancelTask(task.id)
-                        if let error = sidecar.lastError { actionError = error }
-                        await loadDetail()
-                    }
+                    confirmCancel = true
                 }
                 .buttonStyle(.bordered)
             }

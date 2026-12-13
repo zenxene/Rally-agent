@@ -1,6 +1,21 @@
 import SwiftUI
 import AppKit
 
+private struct ContentLayoutState {
+    var ratio: CGFloat = 0.55
+    var rightOpen = true
+    var leftCollapsed = false
+    var dragging = false
+    var dragStartX: CGFloat?
+    var dragStartRatio: CGFloat = 0.55
+}
+
+private struct ContentPresentationState {
+    var showSearch = false
+    var showSettings = false
+    var highlightedID: String?
+}
+
 /// Main interface: three-column skeleton (left nav + conversation
 /// surface + capsule-tab workstation), barHeight=40 coaxial top bar,
 /// panel radius 24 with seed-driven aurora ambient light (P0), MD3
@@ -16,15 +31,45 @@ struct ContentView: View {
     @AppStorage("rally.themeMode") private var themeMode = "system"
     @StateObject private var workStore = WorkSurfaceStore()
 
-    @State private var ratio: CGFloat = 0.55
-    @State private var rightOpen = true
-    @State private var leftCollapsed = false
-    @State private var dragging = false
-    @State private var dragStartX: CGFloat?
-    @State private var dragStartRatio: CGFloat = 0.55
-    @State private var showSearch = false
-    @State private var showSettings = false
-    @State private var highlightedID: String?
+    @State private var layout = ContentLayoutState()
+    @State private var presentation = ContentPresentationState()
+
+    private var ratio: CGFloat {
+        get { layout.ratio }
+        nonmutating set { layout.ratio = newValue }
+    }
+    private var rightOpen: Bool {
+        get { layout.rightOpen }
+        nonmutating set { layout.rightOpen = newValue }
+    }
+    private var leftCollapsed: Bool {
+        get { layout.leftCollapsed }
+        nonmutating set { layout.leftCollapsed = newValue }
+    }
+    private var dragging: Bool {
+        get { layout.dragging }
+        nonmutating set { layout.dragging = newValue }
+    }
+    private var dragStartX: CGFloat? {
+        get { layout.dragStartX }
+        nonmutating set { layout.dragStartX = newValue }
+    }
+    private var dragStartRatio: CGFloat {
+        get { layout.dragStartRatio }
+        nonmutating set { layout.dragStartRatio = newValue }
+    }
+    private var showSearch: Bool {
+        get { presentation.showSearch }
+        nonmutating set { presentation.showSearch = newValue }
+    }
+    private var showSettings: Bool {
+        get { presentation.showSettings }
+        nonmutating set { presentation.showSettings = newValue }
+    }
+    private var highlightedID: String? {
+        get { presentation.highlightedID }
+        nonmutating set { presentation.highlightedID = newValue }
+    }
 
     private var theme: RallyTheme {
         CustomSeed.resolvedTheme(presetID: seedPreset, customHex: customSeedHex,
@@ -44,9 +89,8 @@ struct ContentView: View {
         // points; ignoresSafeArea is what lets it sit in the titlebar zone
         // instead of being pushed below it (the M1.6 screenshot bug).
         VStack(spacing: 0) {
-            TitleBarView(leftCollapsed: $leftCollapsed, rightOpen: $rightOpen,
-                         onNewConversation: newConversation,
-                         onCompact: { Task { await sidecar.compactChat() } })
+            TitleBarView(leftCollapsed: $layout.leftCollapsed,
+                         rightOpen: $layout.rightOpen)
             HStack(spacing: 0) {
                 LeftNavView(collapsed: leftCollapsed,
                             seedPreset: $seedPreset, themeMode: $themeMode,
@@ -61,8 +105,7 @@ struct ContentView: View {
 
                 GeometryReader { geo in
                     HStack(spacing: 0) {
-                        ChatPanelView(highlightedID: $highlightedID,
-                                      onSearch: { showSearch = true },
+                        ChatPanelView(highlightedID: $presentation.highlightedID,
                                       onOpenOverview: {
                                           withAnimation(DesignTokens.motion(
                                               DesignTokens.springPanel,
@@ -74,7 +117,16 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background { ChatAmbientBackground() }
                         .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusPanel))
-                        .shadow(color: .black.opacity(0.10), radius: 16, y: 4)
+                        .background {
+                            // Shadow on a static shape behind the panel. With
+                            // .shadow on the panel itself the compositor
+                            // re-rendered the whole card every fast scrolled
+                            // frame: measured 44 dropped frames out of 240 at
+                            // 60px/tick, versus 0-3 with the shadow behind.
+                            RoundedRectangle(cornerRadius: DesignTokens.radiusPanel)
+                                .fill(theme.surface)
+                                .shadow(color: .black.opacity(0.10), radius: 16, y: 4)
+                        }
 
                         if rightOpen {
                             divider(totalWidth: geo.size.width)
@@ -110,42 +162,44 @@ struct ContentView: View {
         .environmentObject(workStore)
         .foregroundStyle(theme.onSurface)
         .preferredColorScheme(preferredScheme)
-        .sheet(isPresented: $showSearch) {
-            SearchSheet(highlightedID: $highlightedID)
+        .sheet(isPresented: $presentation.showSearch) {
+            SearchSheet(highlightedID: $presentation.highlightedID)
                 .environment(\.rallyTheme, theme)
                 .environmentObject(sidecar)
         }
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $presentation.showSettings) {
             SettingsSheet(seedPreset: $seedPreset, themeMode: $themeMode,
                           customSeedHex: $customSeedHex)
                 .environment(\.rallyTheme, theme)
                 .environmentObject(sidecar)
         }
-        .background {
-            Group {
-                Button("") {
-                    withAnimation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion)) {
-                        leftCollapsed.toggle()
-                    }
-                }
-                .keyboardShortcut("b", modifiers: .command)
-                Button("") {
-                    withAnimation(DesignTokens.motion(DesignTokens.springPanel, reduceMotion: reduceMotion)) {
-                        rightOpen.toggle()
-                    }
-                }
-                .keyboardShortcut("b", modifiers: [.command, .option])
-                Button("") { showSearch = true }
-                    .keyboardShortcut("k", modifiers: .command)
-                Button("") { showSettings = true }
-                    .keyboardShortcut(",", modifiers: .command)
-                Button("") { newConversation() }
-                    .keyboardShortcut("n", modifiers: .command)
+        .onReceive(NotificationCenter.default.publisher(for: .rallyToggleSidebar)) { _ in
+            withAnimation(DesignTokens.motion(DesignTokens.springPanel,
+                                              reduceMotion: reduceMotion)) {
+                leftCollapsed.toggle()
             }
-            .opacity(0)
-            .frame(width: 0, height: 0)
-            .accessibilityHidden(true)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .rallyToggleRightPanel)) { _ in
+            withAnimation(DesignTokens.motion(DesignTokens.springPanel,
+                                              reduceMotion: reduceMotion)) {
+                rightOpen.toggle()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .rallyOpenSearch)) { _ in
+            showSearch = true
+        }
+        .overlay(alignment: .top) {
+            if let error = sidecar.lastError {
+                StatusBanner(message: error,
+                             canRetry: !sidecar.isRunning,
+                             onRetry: { sidecar.retry() },
+                             onClose: { sidecar.clearLastError() })
+                    .padding(.top, DesignTokens.barHeight + 8)
+                    .padding(.horizontal, 20)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: sidecar.lastError)
     }
 
     private func newConversation() {
@@ -212,24 +266,29 @@ let seedPresets: [(id: String, name: String, hex: String)] = [
 
 /// Single-row top bar, full window width, height DesignTokens.barHeight.
 /// Traffic lights occupy the leading 78pt (synced in AppDelegate); the
-/// left-nav collapse button sits immediately right of them, then new /
-/// compact; the trailing end keeps only the right-panel toggle. Search
-/// lives in the chat card's own toolbar, settings in the left nav bottom
-/// (the top-bar duplicates were removed on request).
+/// left-nav collapse button sits immediately right of them, then the model
+/// picker; the trailing end keeps only the right-panel toggle. New chat
+/// lives in the left nav and File menu, compact in the 对话 menu, search in
+/// the chat card and 视图 menu — the top bar no longer duplicates them.
 struct TitleBarView: View {
     @Environment(\.rallyTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var sidecar: SidecarManager
     @Binding var leftCollapsed: Bool
     @Binding var rightOpen: Bool
-    var onNewConversation: () -> Void
-    var onCompact: () -> Void
+    @State private var isFullScreen = false
+    @State private var modelPickerOpen = false
+    @State private var modelQuery = ""
 
     var body: some View {
         HStack(spacing: 6) {
             // Traffic-light zone: three 14pt buttons starting at x=12 with
             // 8pt gaps end at x=70; 78 leaves the collapse button clear.
-            Color.clear.frame(width: 78, height: 1)
+            // Full screen hides them, so only a small edge inset remains.
+            Color.clear.frame(width: isFullScreen
+                              ? WindowMetrics.trafficLightReserveFullScreen
+                              : WindowMetrics.trafficLightReserve,
+                              height: 1)
             RoundIconButton(systemName: "sidebar.left",
                             help: leftCollapsed ? "展开左侧栏 (⌘B)" : "折叠左侧栏 (⌘B)",
                             filled: leftCollapsed, size: 28) {
@@ -237,13 +296,7 @@ struct TitleBarView: View {
                     leftCollapsed.toggle()
                 }
             }
-            RoundIconButton(systemName: "square.and.pencil", help: "新建对话 (⌘N)", size: 28) {
-                onNewConversation()
-            }
-            RoundIconButton(systemName: "wand.and.stars", help: "整理上下文", size: 28) {
-                onCompact()
-            }
-            modelMenu
+            modelPickerButton
             Spacer()
             RoundIconButton(systemName: "sidebar.right",
                             help: rightOpen ? "收起右侧栏 (⌥⌘B)" : "打开右侧栏 (⌥⌘B)",
@@ -256,6 +309,9 @@ struct TitleBarView: View {
         .background(theme.surfaceContainer)
         .onAppear { rebuildModelGroups() }
         .onChange(of: sidecar.modelsState) { _, _ in rebuildModelGroups() }
+        .onReceive(NotificationCenter.default.publisher(for: .rallyFullScreenChanged)) { note in
+            isFullScreen = note.object as? Bool ?? false
+        }
     }
 
     /// Provider-grouped picker content. Rebuilt only when models:state
@@ -283,38 +339,29 @@ struct TitleBarView: View {
         modelGroups = order.map { ModelGroup(name: $0, models: buckets[$0] ?? []) }
     }
 
-    /// Model picker: the top bar's one high-frequency control. Groups the
-    /// runtime-validated models by provider name; the active choice is
-    /// check-marked and switching goes through models:select, whose reply
-    /// already carries the refreshed chat state.
-    private var modelMenu: some View {
+    private var filteredModelGroups: [ModelGroup] {
+        let query = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return modelGroups }
+        return modelGroups.compactMap { group in
+            let models = group.models.filter {
+                $0.name.localizedCaseInsensitiveContains(query)
+                    || $0.id.localizedCaseInsensitiveContains(query)
+                    || $0.provider.localizedCaseInsensitiveContains(query)
+            }
+            return models.isEmpty ? nil : ModelGroup(name: group.name, models: models)
+        }
+    }
+
+    /// Model picker: the top bar's one high-frequency control. A popover
+    /// with a search field replaces the 1.7k-item Menu; the active choice
+    /// uses a filled row instead of a checkmark (NO-UI: no menu ticks).
+    private var modelPickerButton: some View {
         let active = sidecar.modelsState?.active
         let current = sidecar.modelsState?.available.first {
             $0.provider == active?.provider && $0.id == active?.model
         }?.name ?? active?.model ?? sidecar.chatState?.model ?? "模型"
-        return Menu {
-            if modelGroups.isEmpty {
-                Text("连接后显示可用模型")
-            } else {
-                ForEach(modelGroups) { group in
-                    Section(group.name) {
-                        ForEach(group.models) { model in
-                            Button {
-                                Task {
-                                    await sidecar.selectModel(
-                                        provider: model.provider,
-                                        model: model.id,
-                                        thinkingLevel: active?.thinkingLevel)
-                                }
-                            } label: {
-                                Label(model.name,
-                                      systemImage: model.provider == active?.provider
-                                          && model.id == active?.model ? "checkmark" : "circle")
-                            }
-                        }
-                    }
-                }
-            }
+        return Button {
+            modelPickerOpen.toggle()
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "cpu")
@@ -333,10 +380,94 @@ struct TitleBarView: View {
             .clipShape(Capsule())
             .overlay(Capsule().stroke(theme.outlineVariant.opacity(0.45), lineWidth: 1))
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .buttonStyle(.plain)
         .help("切换模型")
+        .accessibilityLabel("当前模型 \(current)，打开模型选择")
+        .popover(isPresented: $modelPickerOpen, arrowEdge: .bottom) {
+            modelPicker
+        }
+    }
+
+    private var modelPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("搜索模型或提供商", text: $modelQuery)
+                .textFieldStyle(.plain)
+                .font(DesignTokens.fontCaptionPlus)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(theme.surfaceContainerHigh.opacity(0.7))
+                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
+                .overlay(RoundedRectangle(cornerRadius: DesignTokens.radiusRow)
+                    .stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
+                .focusEffectDisabled()
+                .accessibilityLabel("搜索模型")
+
+            if filteredModelGroups.isEmpty {
+                Text(modelGroups.isEmpty ? "连接后显示可用模型" : "没有匹配的模型")
+                    .font(DesignTokens.fontCaption)
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .frame(maxWidth: .infinity, minHeight: 80)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(filteredModelGroups) { group in
+                            Text(group.name)
+                                .font(DesignTokens.fontMicro.weight(.semibold))
+                                .foregroundStyle(theme.onSurfaceVariant)
+                                .padding(.horizontal, 8)
+                                .padding(.top, 6)
+                            ForEach(group.models) { model in
+                                modelRow(model, active: sidecar.modelsState?.active)
+                            }
+                        }
+                    }
+                }
+                .frame(width: 340, height: 360)
+            }
+        }
+        .padding(12)
+        .frame(width: 364)
+    }
+
+    private func modelRow(_ model: ModelSummary,
+                          active: ModelSelection?) -> some View {
+        let selected = model.provider == active?.provider && model.id == active?.model
+        return Button {
+            modelPickerOpen = false
+            modelQuery = ""
+            Task {
+                _ = await sidecar.selectModel(provider: model.provider,
+                                              model: model.id,
+                                              thinkingLevel: active?.thinkingLevel)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "circle.inset.filled" : "circle")
+                    .font(.system(size: 9))
+                    .foregroundStyle(selected ? theme.primary : theme.outline)
+                Text(model.name)
+                    .font(DesignTokens.fontCaptionPlus)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if selected {
+                    Text("当前")
+                        .font(DesignTokens.fontMicro)
+                        .foregroundStyle(theme.onSecondaryContainer)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(theme.secondaryContainer)
+                        .clipShape(Capsule())
+                }
+            }
+            .foregroundStyle(theme.onSurface)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(selected ? theme.secondaryContainer.opacity(0.7) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(model.id)
     }
 }
 
@@ -346,8 +477,8 @@ struct TitleBarView: View {
 /// The session list is real (sidecar `sessions:list`): the current
 /// conversation is highlighted; past conversations are listed with
 /// their age and message count. The runtime cannot switch back to a
-/// past conversation, so tapping one explains that instead of faking
-/// a switch.
+/// past conversation, so those rows are rendered read-only instead of
+/// pretending to be clickable.
 struct LeftNavView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.rallyTheme) private var theme
@@ -359,7 +490,6 @@ struct LeftNavView: View {
     var onSearch: () -> Void
     var onSettings: () -> Void
     var onCurrentConversation: () -> Void
-    @State private var sessionNotice: String?
 
     private var identityName: String {
         sidecar.identityState?["name"]?.stringValue ?? "Rally"
@@ -437,44 +567,67 @@ struct LeftNavView: View {
     private func sessionRow(_ session: SessionSummary) -> some View {
         let title = session.isCurrent && session.title == "空会话"
             ? currentTitle : session.title
-        return Button {
-            if session.isCurrent {
-                sessionNotice = nil
-                onCurrentConversation()
-            } else {
-                sessionNotice = "「\(title)」是历史会话。运行时只有一个进行中的对话，暂不支持切换回旧会话继续聊；当前对话不受影响。"
-            }
-        } label: {
-            HStack(alignment: .top, spacing: DesignTokens.space2) {
-                Image(systemName: session.isCurrent ? "bubble.left.fill" : "clock.arrow.circlepath")
-                    .font(DesignTokens.fontCaption)
-                    .padding(.top, 2)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(DesignTokens.fontBody)
-                        .lineLimit(1)
-                    Text("\(relativeTime(session.updatedAt)) · \(session.messageCount) 条消息\(session.isCurrent ? " · 当前" : "")")
-                        .font(DesignTokens.fontCaption)
-                        .foregroundStyle(theme.onSurfaceVariant.opacity(0.85))
-                        .lineLimit(1)
+        if session.isCurrent {
+            return AnyView(
+                Button {
+                    onCurrentConversation()
+                } label: {
+                    sessionRowContent(session, title: title)
                 }
-                Spacer()
-                if session.isCurrent, sidecar.chatState?.busy ?? false {
-                    Circle().fill(theme.ok).frame(width: 7, height: 7)
-                        .padding(.top, 5)
-                }
-            }
-            .foregroundStyle(session.isCurrent ? theme.onSecondaryContainer
-                                               : theme.onSurfaceVariant)
-            .padding(.horizontal, DesignTokens.space3)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(session.isCurrent ? theme.secondaryContainer : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
-            .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .help("回到当前对话")
+            )
         }
-        .buttonStyle(.plain)
-        .help(session.isCurrent ? "回到当前对话" : "历史会话暂不支持切换")
+        // The runtime has one live conversation and no switch/transcript
+        // channel. A disabled read-only row is honest; a button that only
+        // explains why it cannot work is a fake entry.
+        return AnyView(
+            sessionRowContent(session, title: title, readOnly: true)
+                .help("历史会话只读；运行时暂不支持切换回旧会话")
+        )
+    }
+
+    private func sessionRowContent(_ session: SessionSummary,
+                                   title: String,
+                                   readOnly: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: DesignTokens.space2) {
+            Image(systemName: session.isCurrent ? "bubble.left.fill" : "clock.arrow.circlepath")
+                .font(DesignTokens.fontCaption)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(DesignTokens.fontBody)
+                    .lineLimit(1)
+                Text("\(relativeTime(session.updatedAt)) · \(session.messageCount) 条消息\(session.isCurrent ? " · 当前" : "")")
+                    .font(DesignTokens.fontCaption)
+                    .foregroundStyle(theme.onSurfaceVariant.opacity(0.85))
+                    .lineLimit(1)
+            }
+            Spacer()
+            if readOnly {
+                Text("只读")
+                    .font(DesignTokens.fontMicro.weight(.medium))
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(theme.surfaceContainerHigh)
+                    .clipShape(Capsule())
+                    .padding(.top, 3)
+            }
+            if session.isCurrent, sidecar.chatState?.busy ?? false {
+                Circle().fill(theme.ok).frame(width: 7, height: 7)
+                    .padding(.top, 5)
+                    .accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(session.isCurrent ? theme.onSecondaryContainer
+                                           : theme.onSurfaceVariant)
+        .padding(.horizontal, DesignTokens.space3)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(session.isCurrent ? theme.secondaryContainer : Color.clear)
+        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
+        .contentShape(Rectangle())
     }
 
     private func relativeTime(_ ms: Double) -> String {
@@ -538,26 +691,6 @@ struct LeftNavView: View {
             .help("在 Finder 中打开工作区")
             sectionTitle("会话")
             sessionList
-            if let sessionNotice {
-                HStack(alignment: .top, spacing: 6) {
-                    Text(sessionNotice)
-                        .font(DesignTokens.fontCaption)
-                        .foregroundStyle(theme.onWarnContainer)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        self.sessionNotice = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .frame(width: 16, height: 16)
-                    }
-                    .buttonStyle(.plain)
-                    .help("关闭提示")
-                }
-                .padding(DesignTokens.space2)
-                .background(theme.warnContainer)
-                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusRow))
-            }
             seedAndThemeRow
             identityRow
         }
@@ -631,6 +764,7 @@ struct LeftNavView: View {
                 }
                 .buttonStyle(.plain)
                 .help(preset.name)
+                .accessibilityLabel("主题色 \(preset.name)")
             }
             Button {
                 if CustomSeed.isValid(customSeedHex) {
@@ -654,6 +788,7 @@ struct LeftNavView: View {
             }
             .buttonStyle(.plain)
             .help("自定义主题色（在设置中编辑 hex）")
+            .accessibilityLabel("自定义主题色")
             Spacer()
             Menu {
                 modeButton("light", "浅色", "sun.max")
@@ -705,16 +840,6 @@ struct QuotePill: Identifiable, Equatable {
 
 // MARK: - Chat panel
 
-/// Height of the composer's text field in its current layout. The field
-/// reports it directly, so the stacked layout triggers on real wrapping
-/// instead of an estimate measured at another width.
-private struct ComposerFieldHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 /// Footnote reference tap payload: the scroll target (a footnote block's
 /// view id) plus a nonce so tapping the same reference twice still fires
 /// the change that drives `proxy.scrollTo`.
@@ -723,34 +848,71 @@ private struct FootnoteJump: Equatable {
     var nonce: Int
 }
 
+/// Composer-only state. Keeping it in one value type drops the panel from
+/// ten independent @State properties to four while preserving the exact
+/// single-row-to-stacked transition required by NO-UI-01.
+private struct ChatComposerState {
+    var draft = ""
+    var attachments: [String] = []
+    var quotePills: [QuotePill] = []
+    var uploading = false
+    var uploadError: String?
+    var composerExpanded = false
+    var composerFocused = false
+    var composerFieldHeight: CGFloat = 29
+}
+
 struct ChatPanelView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @EnvironmentObject private var workStore: WorkSurfaceStore
     @Environment(\.rallyTheme) private var theme
     @Binding var highlightedID: String?
-    var onSearch: () -> Void
     var onOpenOverview: () -> Void
     /// Footnote reference taps: scroll target plus a nonce so tapping the
     /// same reference twice still fires the change.
     @State private var footnoteJump: FootnoteJump?
-    @State private var draft = ""
-    @State private var attachments: [String] = []
-    @State private var quotePills: [QuotePill] = []
-    @State private var uploading = false
-    @State private var uploadError: String?
+    @State private var composerState = ChatComposerState()
     /// Set when chat:abort fails, so a broken stop is visible instead of
     /// leaving the reply streaming with no way to tell why.
     @State private var stopError: String?
-    /// The composer only stacks once the draft actually wraps at full
-    /// width. A one-line draft keeps the original single-row shape, so
-    /// nothing moves up before the text needs the room.
-    @State private var composerExpanded = false
     /// True while the reader sits at the newest message. Streaming text
     /// only auto-scrolls in that state; scrolling up to read history
     /// stops the follow until the reader returns to the bottom.
     @State private var followBottom = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @FocusState private var composerFocused: Bool
+
+    private var draft: String {
+        get { composerState.draft }
+        nonmutating set { composerState.draft = newValue }
+    }
+    private var attachments: [String] {
+        get { composerState.attachments }
+        nonmutating set { composerState.attachments = newValue }
+    }
+    private var quotePills: [QuotePill] {
+        get { composerState.quotePills }
+        nonmutating set { composerState.quotePills = newValue }
+    }
+    private var uploading: Bool {
+        get { composerState.uploading }
+        nonmutating set { composerState.uploading = newValue }
+    }
+    private var uploadError: String? {
+        get { composerState.uploadError }
+        nonmutating set { composerState.uploadError = newValue }
+    }
+    private var composerExpanded: Bool {
+        get { composerState.composerExpanded }
+        nonmutating set { composerState.composerExpanded = newValue }
+    }
+    private var composerFocused: Bool {
+        get { composerState.composerFocused }
+        nonmutating set { composerState.composerFocused = newValue }
+    }
+    private var composerFieldHeight: CGFloat {
+        get { composerState.composerFieldHeight }
+        nonmutating set { composerState.composerFieldHeight = newValue }
+    }
 
     private var messages: [ChatLine] { sidecar.chatState?.messages ?? [] }
     /// Lines with drawable content. The runtime emits assistant turns that
@@ -811,22 +973,12 @@ struct ChatPanelView: View {
         }
     }
 
-    // Frosted header: search on the leading edge, presence capsule centred.
-    // Search moved here from the window top bar; the capsule stays the
-    // visual anchor of the chat card.
+    // Frosted header: the presence capsule is the visual anchor of the
+    // chat card. Search lives in the left nav and the 视图 menu, not here;
+    // a second icon was duplicate chrome.
     private var header: some View {
         ZStack {
-            HStack {
-                Spacer()
-                PresenceCapsuleView { onOpenOverview() }
-                Spacer()
-            }
-            HStack {
-                RoundIconButton(systemName: "magnifyingglass", help: "搜索 (⌘K)", size: 28) {
-                    onSearch()
-                }
-                Spacer()
-            }
+            PresenceCapsuleView { onOpenOverview() }
         }
         .padding(.horizontal, 16)
         .frame(height: DesignTokens.panelHeaderHeight)
@@ -1034,13 +1186,6 @@ struct ChatPanelView: View {
         )
         .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
         .frame(maxWidth: .infinity)
-        .onPreferenceChange(ComposerFieldHeightKey.self) { height in
-            // The single-row layout wraps inside its narrow column; once it
-            // grows past one line, latch the stacked layout. Only an empty
-            // draft resets it, so a wrap boundary cannot make the two states
-            // flip back and forth.
-            if !composerExpanded, height > 36 { composerExpanded = true }
-        }
         .animation(DesignTokens.motion(DesignTokens.springLayout,
                                        reduceMotion: reduceMotion),
                    value: attachments)
@@ -1056,23 +1201,44 @@ struct ChatPanelView: View {
         }
     }
 
-    /// One definition shared by both composer states. The text keeps the
-    /// original typography and multi-line growth; its own height drives the
-    /// switch to the stacked layout.
+    /// One definition shared by both composer states. The text view reflows
+    /// on every keystroke and reports its own laid-out height; the composer
+    /// switches to the stacked layout as soon as the draft wraps.
+    ///
+    /// The height is kept in SwiftUI state and applied as a frame: an
+    /// NSViewRepresentable whose content grows does not invalidate SwiftUI's
+    /// layout by itself, so without this the field stayed one line tall and
+    /// clipped the wrapped text.
     private var composerField: some View {
-        TextField("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…", text: $draft, axis: .vertical)
-            .textFieldStyle(.plain)
-            .font(DesignTokens.fontBodyPlus)
-            .lineLimit(1...6)
-            .focused($composerFocused)
-            .padding(.vertical, 6)
-            .frame(minHeight: 30, alignment: .leading)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: ComposerFieldHeightKey.self,
-                                           value: proxy.size.height)
-                }
+        ZStack(alignment: .topLeading) {
+            if draft.isEmpty {
+                Text("给 \(sidecar.identityState?["name"]?.stringValue ?? "Rally") 发消息…")
+                    .font(DesignTokens.fontBodyPlus)
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .padding(.vertical, 6)
+                    .allowsHitTesting(false)
             }
+            ComposerTextView(
+                text: $composerState.draft,
+                isFocused: $composerState.composerFocused,
+                font: .systemFont(ofSize: 14.5),
+                textColor: NSColor(theme.onSurface),
+                lineLimit: 6,
+                onHeightChange: { height in
+                    if abs(composerFieldHeight - height) > 0.5 {
+                        composerFieldHeight = height
+                    }
+                    // The single-row layout wraps inside its narrow column;
+                    // once it grows past one line, latch the stacked layout.
+                    // Only an empty draft resets it, so a wrap boundary cannot
+                    // make the two states flip back and forth.
+                    if !composerExpanded, height > 36 { composerExpanded = true }
+                },
+                onSubmit: { sendDraft() }
+            )
+            .frame(height: composerFieldHeight)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// A single "+" carries everything the composer can attach: files, a
@@ -1793,20 +1959,16 @@ struct WorkstationView: View {
 
     private var tasks: [TaskSummary] { sidecar.taskBoard?.tasks ?? [] }
 
-    /// Original six filters, real counts. Mapping per task.ts statuses:
-    /// attention = failed/blocked/interrupted/needs_answer/needs_gate/
-    /// pending_approval or a pending approval object; scheduled needs a
-    /// schedule field TaskSummary does not carry yet, so it counts 0
-    /// until Models gains one (schedules live on their own channel).
+    /// Five filters with real counts. `scheduled` is deliberately absent:
+    /// TaskSummary carries no schedule field and schedules live on their
+    /// own channel, so a "定时 0" chip was a fake entry.
     private let filters: [(id: String, title: String)] = [
-        ("all", "全部"), ("scheduled", "定时"), ("running", "进行中"),
+        ("all", "全部"), ("running", "进行中"),
         ("queued", "排队"), ("attention", "需处理"), ("done", "已完成"),
     ]
 
     private func matches(_ task: TaskSummary, _ id: String) -> Bool {
         switch id {
-        case "scheduled":
-            return false
         case "running":
             return ["running", "working", "executing"].contains(task.status)
         case "queued":
@@ -1926,6 +2088,7 @@ struct WorkstationView: View {
             }
             .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
             .help("编辑身份")
+            .accessibilityLabel("编辑身份")
         }
     }
 
@@ -1993,6 +2156,7 @@ struct TaskCardView: View {
                         .fill(statusColor)
                         .frame(width: 12, height: 12)
                         .overlay(Circle().stroke(theme.surface, lineWidth: 2))
+                        .accessibilityHidden(true)
                 }
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
@@ -2042,6 +2206,8 @@ struct TaskCardView: View {
             RoundedRectangle(cornerRadius: DesignTokens.radiusCard)
                 .stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1)
         )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("任务 \(task.title)，状态 \(task.statusText)")
     }
 }
 
@@ -2121,6 +2287,7 @@ struct RoundIconButton: View {
         .buttonStyle(PressMorphButtonStyle(reduceMotion: reduceMotion))
         .onHover { hovering = $0 }
         .help(help)
+        .accessibilityLabel(help.isEmpty ? systemName : help)
     }
 }
 
@@ -2146,6 +2313,7 @@ struct IconButtonView: View {
         .disabled(!enabled)
         .onHover { hovering = $0 }
         .help(help)
+        .accessibilityLabel(help.isEmpty ? systemName : help)
     }
 }
 

@@ -1,14 +1,15 @@
 import SwiftUI
 
-/// Simple text terminal over the sidecar terminal channels
+/// Simple command terminal over the sidecar terminal channels
 /// (terminal:create/write/resize/ack/close + terminal:event).
 ///
 /// This is deliberately NOT a VT/xterm emulator: output is ANSI-stripped
-/// plain text in a scrolling view, input is line-based (Enter sends the
-/// line plus "\n"). Full-screen programs (vim, top, pagers) will not
-/// render usefully; ordinary shell commands will. A real emulator
-/// (SwiftTerm) can replace the rendering later without changing the
-/// channel contract.
+/// plain text, input is line-based (Enter sends the line plus "\n").
+/// Full-screen programs (vim, top, pagers) will not render usefully;
+/// ordinary shell commands will. Output now lives in an NSTextView and
+/// appends only new chunks, so a 200k-character session does not force a
+/// SwiftUI re-layout on every byte. A real emulator (SwiftTerm) can
+/// replace the renderer later without changing the channel contract.
 ///
 /// Usage from the work surface:
 ///   TerminalView(sidecar: sidecar)                 // workspace cwd
@@ -83,24 +84,11 @@ struct TerminalView: View {
 
     private var output: some View {
         GeometryReader { proxy in
-            ScrollViewReader { scroll in
-                ScrollView {
-                    Text(model.output.isEmpty ? " " : model.output)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(theme.onSurface)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .id("terminal-bottom")
+            TerminalOutputView(text: model.output, theme: theme)
+                .onAppear { model.viewSizeChanged(proxy.size, sidecar: sidecar) }
+                .onChange(of: proxy.size) { _, size in
+                    model.viewSizeChanged(size, sidecar: sidecar)
                 }
-                .onChange(of: model.output) { _, _ in
-                    scroll.scrollTo("terminal-bottom", anchor: .bottom)
-                }
-            }
-            .onAppear { model.viewSizeChanged(proxy.size, sidecar: sidecar) }
-            .onChange(of: proxy.size) { _, size in
-                model.viewSizeChanged(size, sidecar: sidecar)
-            }
         }
     }
 

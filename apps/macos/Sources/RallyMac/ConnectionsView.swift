@@ -25,6 +25,44 @@ struct SshServerRow: Identifiable, Equatable {
     let checked: Bool
 }
 
+private struct ConnectionCards {
+    var feishu = ConnectionCardState()
+    var qqMail = ConnectionCardState()
+    var qqBot = ConnectionCardState()
+}
+
+private struct ConnectionDrafts {
+    var feishuAppId = ""
+    var feishuSecret = ""
+    var qqAppId = ""
+    var qqSecret = ""
+    var mailAddress = ""
+    var mailCode = ""
+    var sshName = ""
+    var sshHost = ""
+    var sshPort = "22"
+    var sshUser = ""
+    var sshAuth = "password"
+    var sshSecret = ""
+}
+
+private struct ConnectionUIState {
+    var busyCard: String?
+    var expandedCard: String?
+    var banner: String?
+    var credentialFormFor: String?
+    var confirmDisconnect: String?
+    var confirmSshDisable: String?
+}
+
+enum ConnectionsPolling {
+    /// A hidden tab or a background app must not keep the 2-second
+    /// connectors:* poll alive.
+    static func shouldPoll(isActive: Bool, sceneActive: Bool) -> Bool {
+        isActive && sceneActive
+    }
+}
+
 /// Connections page (P1): Feishu / QQ mail / SSH / QQ cards, radius 26,
 /// 44pt brand tiles, status dot + text, real action buttons per state.
 /// Credential entry is deliberately not a plaintext form here: the
@@ -33,30 +71,44 @@ struct SshServerRow: Identifiable, Equatable {
 struct ConnectionsView: View {
     @EnvironmentObject private var sidecar: SidecarManager
     @Environment(\.rallyTheme) private var theme
-    @State private var feishu = ConnectionCardState()
-    @State private var qqMail = ConnectionCardState()
-    @State private var qqBot = ConnectionCardState()
+    @Environment(\.scenePhase) private var scenePhase
+    /// `WorkSurfaceView` keeps every tab alive in a ZStack; this flag is
+    /// what tells the hidden connections tab to stop polling.
+    var isActive: Bool = true
+    @State private var cards = ConnectionCards()
+    @State private var drafts = ConnectionDrafts()
+    @State private var ui = ConnectionUIState()
     @State private var sshServers: [SshServerRow] = []
     @State private var sshLoaded = false
-    @State private var busyCard: String?
-    @State private var expandedCard: String?
-    @State private var banner: String?
-    // Credential entry. Values are only sent to the sidecar vault and are
-    // cleared after a successful save; nothing is persisted on this side.
-    @State private var feishuAppId = ""
-    @State private var feishuSecret = ""
-    @State private var qqAppId = ""
-    @State private var qqSecret = ""
-    @State private var mailAddress = ""
-    @State private var mailCode = ""
-    @State private var sshName = ""
-    @State private var sshHost = ""
-    @State private var sshPort = "22"
-    @State private var sshUser = ""
-    @State private var sshAuth = "password"
-    @State private var sshSecret = ""
-    /// Which card has its credential form open while already connected.
-    @State private var credentialFormFor: String?
+
+    private var feishu: ConnectionCardState {
+        get { cards.feishu }
+        nonmutating set { cards.feishu = newValue }
+    }
+    private var qqMail: ConnectionCardState {
+        get { cards.qqMail }
+        nonmutating set { cards.qqMail = newValue }
+    }
+    private var qqBot: ConnectionCardState {
+        get { cards.qqBot }
+        nonmutating set { cards.qqBot = newValue }
+    }
+    private var busyCard: String? {
+        get { ui.busyCard }
+        nonmutating set { ui.busyCard = newValue }
+    }
+    private var expandedCard: String? {
+        get { ui.expandedCard }
+        nonmutating set { ui.expandedCard = newValue }
+    }
+    private var banner: String? {
+        get { ui.banner }
+        nonmutating set { ui.banner = newValue }
+    }
+    private var credentialFormFor: String? {
+        get { ui.credentialFormFor }
+        nonmutating set { ui.credentialFormFor = newValue }
+    }
 
     var body: some View {
         ScrollView {
@@ -91,7 +143,7 @@ struct ConnectionsView: View {
                 }
                 imCard(id: "feishu", title: "飞书", glyph: "飞",
                        brand: Color(hex: "#3370FF"), state: feishu,
-                       appId: $feishuAppId, secret: $feishuSecret,
+                       appId: $drafts.feishuAppId, secret: $drafts.feishuSecret,
                        saveChannel: "feishu:save",
                        retryChannel: "feishu:retry", pairChannel: "feishu:pair",
                        disconnectChannel: "feishu:disconnect")
@@ -99,7 +151,7 @@ struct ConnectionsView: View {
                 sshCard
                 imCard(id: "qqbot", title: "QQ", glyph: "Q",
                        brand: Color(hex: "#12B7F5"), state: qqBot,
-                       appId: $qqAppId, secret: $qqSecret,
+                       appId: $drafts.qqAppId, secret: $drafts.qqSecret,
                        saveChannel: "qqbot:save",
                        retryChannel: "qqbot:retry", pairChannel: "qqbot:pair",
                        disconnectChannel: "qqbot:disconnect")
@@ -107,16 +159,72 @@ struct ConnectionsView: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task {
+        .task(id: ConnectionsPolling.shouldPoll(isActive: isActive,
+                                               sceneActive: scenePhase == .active)) {
+            guard ConnectionsPolling.shouldPoll(isActive: isActive,
+                                                sceneActive: scenePhase == .active) else {
+                return
+            }
             await refreshAll()
             // Connection transitions happen inside the runtime (websocket
-            // handshake, pairing, tool grants), so this page polls while it
-            // is visible instead of showing a stale "connecting" forever.
+            // handshake, pairing, tool grants), so this page polls only
+            // while its tab is visible and the app is foreground.
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if Task.isCancelled { break }
                 await refreshAll(resetBanner: false)
             }
+        }
+        .confirmationDialog(
+            "断开连接？",
+            isPresented: Binding(
+                get: { ui.confirmDisconnect != nil },
+                set: { if !$0 { ui.confirmDisconnect = nil } }),
+            titleVisibility: .visible,
+            presenting: ui.confirmDisconnect
+        ) { card in
+            Button("断开", role: .destructive) {
+                ui.confirmDisconnect = nil
+                Task {
+                    switch card {
+                    case "feishu": await perform("feishu", "feishu:disconnect")
+                    case "qqmail": await perform("qqmail", "qqmail:disconnect")
+                    case "qqbot": await perform("qqbot", "qqbot:disconnect")
+                    default: break
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { ui.confirmDisconnect = nil }
+        } message: { card in
+            Text("断开「\(cardTitle(card))」后，依赖它的对话工具会立即失效；可以稍后重新连接。")
+        }
+        .confirmationDialog(
+            "停用这台 SSH 服务器？",
+            isPresented: Binding(
+                get: { ui.confirmSshDisable != nil },
+                set: { if !$0 { ui.confirmSshDisable = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("停用", role: .destructive) {
+                guard let id = ui.confirmSshDisable else { return }
+                ui.confirmSshDisable = nil
+                Task {
+                    await perform("ssh", "ssh:update",
+                                  args: [.string(id), .bool(false)])
+                }
+            }
+            Button("取消", role: .cancel) { ui.confirmSshDisable = nil }
+        } message: {
+            Text("停用后，使用这台服务器的任务不能再连接；可以稍后重新启用。")
+        }
+    }
+
+    private func cardTitle(_ id: String) -> String {
+        switch id {
+        case "feishu": return "飞书"
+        case "qqmail": return "QQ 邮箱"
+        case "qqbot": return "QQ"
+        default: return id
         }
     }
 
@@ -148,7 +256,7 @@ struct ConnectionsView: View {
                 }
             }
             if state.status != "disconnected" {
-                actionButton(id, "断开") { await perform(id, disconnectChannel) }
+                actionButton(id, "断开") { ui.confirmDisconnect = id }
             }
         } expanded: {
             VStack(alignment: .leading, spacing: 10) {
@@ -232,20 +340,20 @@ struct ConnectionsView: View {
             }
             if qqMail.status != "disconnected" {
                 actionButton("qqmail", "断开") {
-                    await perform("qqmail", "qqmail:disconnect")
+                    ui.confirmDisconnect = "qqmail"
                 }
             }
         } expanded: {
             VStack(alignment: .leading, spacing: 8) {
                 if qqMail.status != "connected" || credentialFormFor == "qqmail" {
-                    labeledField("邮箱地址", text: $mailAddress)
-                    labeledField("授权码", text: $mailCode, secure: true)
+                    labeledField("邮箱地址", text: $drafts.mailAddress)
+                    labeledField("授权码", text: $drafts.mailCode, secure: true)
                     HStack(spacing: 10) {
                         Button("保存并验证") {
                             Task { await saveMailAndVerify() }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(mailAddress.isEmpty || mailCode.isEmpty || busyCard != nil)
+                        .disabled(drafts.mailAddress.isEmpty || drafts.mailCode.isEmpty || busyCard != nil)
                         Text("QQ 邮箱使用授权码，不是登录密码；凭据存入本机保险库。")
                             .font(DesignTokens.fontCaption)
                             .foregroundStyle(theme.onSurfaceVariant)
@@ -263,27 +371,31 @@ struct ConnectionsView: View {
 
     private var sshCard: some View {
         let enabled = sshServers.filter { $0.enabled }.count
+        let verified = sshServers.filter { $0.enabled && $0.checked }.count
         return cardShell(id: "ssh", title: "SSH", glyph: ">_",
                          brand: Color(hex: "#3B6C4E"),
-                         status: sshLoaded ? (enabled > 0 ? "connected" : "disconnected")
-                                           : "disconnected",
-                         detail: sshLoaded ? "\(sshServers.count) 台服务器 · \(enabled) 台启用" : "",
+                         status: !sshLoaded ? "disconnected"
+                             : verified > 0 ? "connected"
+                             : enabled > 0 ? "enabled" : "disconnected",
+                         detail: sshLoaded
+                             ? "\(sshServers.count) 台服务器 · \(enabled) 台启用 · \(verified) 台已验证"
+                             : "",
                          error: nil, loaded: sshLoaded) {
             actionButton("ssh", "管理", prominent: sshServers.isEmpty) {
                 toggleExpanded("ssh")
             }
         } expanded: {
             VStack(alignment: .leading, spacing: 8) {
-                labeledField("名称", text: $sshName)
-                labeledField("主机", text: $sshHost)
-                labeledField("端口", text: $sshPort)
-                labeledField("用户名", text: $sshUser)
+                labeledField("名称", text: $drafts.sshName)
+                labeledField("主机", text: $drafts.sshHost)
+                labeledField("端口", text: $drafts.sshPort)
+                labeledField("用户名", text: $drafts.sshUser)
                 HStack(spacing: 8) {
                     Text("认证方式")
                         .font(DesignTokens.fontCaption)
                         .foregroundStyle(theme.onSurfaceVariant)
                         .frame(width: 84, alignment: .leading)
-                    Picker("", selection: $sshAuth) {
+                    Picker("", selection: $drafts.sshAuth) {
                         Text("密码").tag("password")
                         Text("私钥").tag("privateKey")
                     }
@@ -291,15 +403,15 @@ struct ConnectionsView: View {
                     .labelsHidden()
                     .frame(maxWidth: 200)
                 }
-                labeledField(sshAuth == "password" ? "密码" : "私钥内容",
-                             text: $sshSecret,
-                             secure: sshAuth == "password")
+                labeledField(drafts.sshAuth == "password" ? "密码" : "私钥内容",
+                             text: $drafts.sshSecret,
+                             secure: drafts.sshAuth == "password")
                 HStack(spacing: 10) {
                     Button("添加服务器") {
                         Task { await saveSsh() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(sshName.isEmpty || sshHost.isEmpty || sshUser.isEmpty
+                    .disabled(drafts.sshName.isEmpty || drafts.sshHost.isEmpty || drafts.sshUser.isEmpty
                               || busyCard != nil)
                     Text("凭据存入本机保险库；保存后可在下方列表中验证连接。")
                         .font(DesignTokens.fontCaption)
@@ -312,6 +424,7 @@ struct ConnectionsView: View {
                             Circle()
                                 .fill(server.enabled ? theme.ok : theme.outline)
                                 .frame(width: 8, height: 8)
+                                .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(server.name).font(DesignTokens.fontLabel)
                                 Text(server.host)
@@ -329,10 +442,13 @@ struct ConnectionsView: View {
                             .controlSize(.small)
                             .disabled(busyCard != nil)
                             Button(server.enabled ? "停用" : "启用") {
-                                Task {
-                                    await perform("ssh", "ssh:update",
-                                                  args: [.string(server.id),
-                                                         .bool(!server.enabled)])
+                                if server.enabled {
+                                    ui.confirmSshDisable = server.id
+                                } else {
+                                    Task {
+                                        await perform("ssh", "ssh:update",
+                                                      args: [.string(server.id), .bool(true)])
+                                    }
                                 }
                             }
                             .buttonStyle(.bordered)
@@ -359,11 +475,13 @@ struct ConnectionsView: View {
                     .frame(width: 44, height: 44)
                     .background(brand)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(DesignTokens.fontBodyPlus.weight(.semibold))
                     HStack(spacing: 6) {
                         Circle().fill(statusColor(status, loaded: loaded))
                             .frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
                         Text(statusLabel(status, loaded: loaded))
                             .font(DesignTokens.fontCaption)
                             .foregroundStyle(theme.onSurfaceVariant)
@@ -424,6 +542,7 @@ struct ConnectionsView: View {
         guard loaded else { return "状态未获取" }
         switch status {
         case "connected": return "已连接"
+        case "enabled": return "已启用，未验证"
         case "connecting": return "连接中"
         case "reconnecting": return "重连中"
         case "checking": return "验证中"
@@ -436,6 +555,7 @@ struct ConnectionsView: View {
         guard loaded else { return theme.outline }
         switch status {
         case "connected": return theme.ok
+        case "enabled": return theme.warn
         case "connecting", "reconnecting", "checking": return theme.warn
         case "error": return theme.error
         default: return theme.outline
@@ -497,11 +617,11 @@ struct ConnectionsView: View {
         banner = nil
         do {
             _ = try await sidecar.rpc("qqmail:save", [.object([
-                "address": .string(mailAddress.trimmingCharacters(in: .whitespaces)),
-                "authorizationCode": .string(mailCode.trimmingCharacters(in: .whitespaces)),
+                "address": .string(drafts.mailAddress.trimmingCharacters(in: .whitespaces)),
+                "authorizationCode": .string(drafts.mailCode.trimmingCharacters(in: .whitespaces)),
             ])])
-            mailAddress = ""
-            mailCode = ""
+            drafts.mailAddress = ""
+            drafts.mailCode = ""
             busyCard = nil
             await perform("qqmail", "qqmail:verify")
         } catch {
@@ -511,22 +631,22 @@ struct ConnectionsView: View {
     }
 
     private func saveSsh() async {
-        let port = Int(sshPort.trimmingCharacters(in: .whitespaces)) ?? 22
+        let port = Int(drafts.sshPort.trimmingCharacters(in: .whitespaces)) ?? 22
         let payload: [String: JSONValue] = [
-            "name": .string(sshName.trimmingCharacters(in: .whitespaces)),
-            "host": .string(sshHost.trimmingCharacters(in: .whitespaces)),
+            "name": .string(drafts.sshName.trimmingCharacters(in: .whitespaces)),
+            "host": .string(drafts.sshHost.trimmingCharacters(in: .whitespaces)),
             "port": .number(Double(port)),
-            "username": .string(sshUser.trimmingCharacters(in: .whitespaces)),
-            "auth": .string(sshAuth),
-            "secret": .string(sshSecret),
+            "username": .string(drafts.sshUser.trimmingCharacters(in: .whitespaces)),
+            "auth": .string(drafts.sshAuth),
+            "secret": .string(drafts.sshSecret),
         ]
         await perform("ssh", "ssh:save", args: [.object(payload)])
         if banner == nil {
-            sshName = ""
-            sshHost = ""
-            sshPort = "22"
-            sshUser = ""
-            sshSecret = ""
+            drafts.sshName = ""
+            drafts.sshHost = ""
+            drafts.sshPort = "22"
+            drafts.sshUser = ""
+            drafts.sshSecret = ""
         }
     }
 
@@ -555,6 +675,7 @@ struct ConnectionsView: View {
             .overlay(RoundedRectangle(cornerRadius: DesignTokens.radiusRow)
                 .stroke(theme.outlineVariant.opacity(0.5), lineWidth: 1))
             .frame(maxWidth: 280)
+            .accessibilityLabel(title)
         }
     }
 

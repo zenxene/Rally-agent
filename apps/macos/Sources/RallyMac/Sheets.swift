@@ -93,6 +93,9 @@ struct SettingsSheet: View {
     @Binding var seedPreset: String
     @Binding var themeMode: String
     @Binding var customSeedHex: String
+    /// Overrides the sheet dismissal so the same content can host the
+    /// macOS Settings scene. In a sheet this stays nil and `dismiss` runs.
+    var onClose: (() -> Void)? = nil
     @State private var name = ""
     @State private var customHexDraft = ""
     @State private var saving = false
@@ -103,8 +106,10 @@ struct SettingsSheet: View {
                 Text("设置")
                     .font(DesignTokens.fontTitle)
                 Spacer()
-                Button("完成") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Button("完成") {
+                    if let onClose { onClose() } else { dismiss() }
+                }
+                .keyboardShortcut(.cancelAction)
             }
 
             section("身份") {
@@ -113,6 +118,7 @@ struct SettingsSheet: View {
                     TextField("名字", text: $name)
                         .textFieldStyle(.plain)
                         .font(DesignTokens.fontBody)
+                        .accessibilityLabel("名字")
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .background(theme.surfaceContainerHigh.opacity(0.6))
@@ -168,6 +174,7 @@ struct SettingsSheet: View {
                         }
                         .buttonStyle(.plain)
                         .help(preset.name)
+                        .accessibilityLabel("主题色 \(preset.name)")
                     }
                     Button {
                         if let normalized = normalizedHex(customHexDraft) {
@@ -197,11 +204,13 @@ struct SettingsSheet: View {
                     .buttonStyle(.plain)
                     .disabled(normalizedHex(customHexDraft) == nil)
                     .help("应用自定义主题色")
+                    .accessibilityLabel("应用自定义主题色")
                 }
                 HStack(spacing: 10) {
                     TextField("#RRGGBB", text: $customHexDraft)
                         .textFieldStyle(.plain)
                         .font(DesignTokens.fontMono)
+                        .accessibilityLabel("自定义主题色十六进制")
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .background(theme.surfaceContainerHigh.opacity(0.6))
