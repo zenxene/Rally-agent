@@ -12,12 +12,62 @@ const build = new URL("../build/", import.meta.url);
 const assets = new URL("../src/renderer/src/assets/", import.meta.url);
 await mkdir(build, { recursive: true });
 await mkdir(assets, { recursive: true });
-const sizes = [16, 32, 48, 256];
+
+const MACOS_CANVAS = 1024;
+const MACOS_BODY = 824;
+const MACOS_PAD = (MACOS_CANVAS - MACOS_BODY) / 2; // 100
+// readPNG 返回的是普通对象，只有 resize() 产出真正的 PNG 实例（带 pack()）。
+// 从这里取类，避免新增 pngjs 依赖、也不动 package-lock。
+const PNG = resize(source, 1, 1).constructor;
+
+const sizes = [16, 24, 32, 48, 64, 128, 256];
 await writeFile(new URL("icon.ico", build), imagesToIco(sizes.map(size => resize(source, size, size))));
 await writePng(new URL("icon.png", build), resize(source, 1024, 1024));
+// macOS 专用母版：Apple 几何契约要求 1024 画布内本体 824×824、四边留白 100。
+// electron-builder 只会等比缩放转 .icns，不做留白，所以留白必须画进 PNG。
+// Windows 继续用上面的满幅 icon.png / icon.ico —— 满幅才是 Windows 的正确做法。
+await writePng(new URL("icon-macos.png", build), macosMaster(source));
 await writePng(new URL("rally-mark.png", assets), resize(source, 320, 320));
 await writePng(new URL("rally-favicon.png", assets), resize(source, 64, 64));
-console.log("Generated transparent Rally icons from docs/icon.png: Windows ICO, 1024px app icon (converted to .icns on macOS), 320px mark, 64px favicon");
+console.log("Generated transparent Rally icons from docs/icon.png: Windows ICO (7 pages), 1024px app icon, macOS 824/1024 master, 320px mark, 64px favicon");
+
+/** 1024 透明画布 + 824 本体居中，本体按 alpha>=250 包围盒裁出后双轴分别缩放。 */
+function macosMaster(image) {
+  const box = alphaBox(image, 250);
+  const cropped = new PNG({ width: box.width, height: box.height });
+  for (let y = 0; y < box.height; y++) {
+    const from = ((box.top + y) * image.width + box.left) * 4;
+    cropped.data.set(image.data.subarray(from, from + box.width * 4), y * box.width * 4);
+  }
+  const body = resize(cropped, MACOS_BODY, MACOS_BODY);
+  const canvas = new PNG({ width: MACOS_CANVAS, height: MACOS_CANVAS });
+  canvas.data.fill(0);
+  for (let y = 0; y < MACOS_BODY; y++) {
+    const from = y * MACOS_BODY * 4;
+    canvas.data.set(body.data.subarray(from, from + MACOS_BODY * 4), ((MACOS_PAD + y) * MACOS_CANVAS + MACOS_PAD) * 4);
+  }
+  return canvas;
+}
+
+/** alpha >= threshold 的包围盒；全透明时退化为整幅画布。 */
+function alphaBox(image, threshold) {
+  const { width, height, data } = image;
+  let left = width;
+  let top = height;
+  let right = -1;
+  let bottom = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (data[(y * width + x) * 4 + 3] < threshold) continue;
+      if (x < left) left = x;
+      if (x > right) right = x;
+      if (y < top) top = y;
+      if (y > bottom) bottom = y;
+    }
+  }
+  if (right < left || bottom < top) return { left: 0, top: 0, width, height };
+  return { left, top, width: right - left + 1, height: bottom - top + 1 };
+}
 
 function writePng(path, image) {
   return new Promise((resolve, reject) => {
