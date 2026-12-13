@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import type {
 	Cluster, CollectCtx, CoverageWindow, FeedConfig, Generator,
-	RawItem, RunReport, SourcePlugin, UnitDraft,
+	GeneratorInput, RawItem, RunReport, SourcePlugin, UnitDraft,
 } from "./types.ts";
 import { citationId } from "./types.ts";
 import { clusterItems, textHash } from "./dedup.ts";
@@ -182,7 +182,18 @@ export const mockGenerator: Generator = {
 			kicker: `${input.clusters.length} 条`,
 			bodyMd: lines.join("\n").slice(0, input.limits.maxChars),
 			citations: input.clusters.flatMap((c) => c.items.map(citationId)),
-			why: "占位生成器：窗口内条目的确定性摘要，尚未接 rally 会话。",
+			why: mockWhy(input),
 		};
 	},
 };
+
+/** 真实的推荐理由：只用这一轮实际拿到的条目数与来源名，不留占位说明。 */
+function mockWhy(input: GeneratorInput): string {
+	const itemCount = input.clusters.reduce((total, cluster) => total + cluster.items.length, 0);
+	const sources = [...new Set(input.clusters.flatMap((cluster) => cluster.items.map((item) => item.sourceId)))];
+	const named = sources.slice(0, 3).join("、");
+	const rest = sources.length > 3 ? ` 等 ${sources.length} 个来源` : "";
+	const from = input.window.from.slice(0, 10);
+	const to = input.window.to.slice(0, 10);
+	return `${from} 至 ${to} 之间抓到 ${itemCount} 条，聚成 ${input.clusters.length} 簇，来源 ${named}${rest}；正文按条目标题汇总，未经模型改写。`;
+}

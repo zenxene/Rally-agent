@@ -3,6 +3,7 @@ import { Heart, MessageCircle, Pencil, Play, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FeedReaction, FeedState, FeedUnitView } from "../../../shared/feed";
 import { SPRING_LAYOUT } from "../md3/springs";
+import { setComposerQuote } from "../composer-quote";
 import { useApp } from "../store";
 import { cn } from "../utils/cn";
 import { RichText } from "./RichText";
@@ -37,6 +38,28 @@ const OUTCOME_TEXT: Record<string, string> = {
   rejected_validation: "本轮内容未通过校验，未发布",
   failed: "本轮生成失败",
 };
+
+/**
+ * 把一条 Feed 内容拼成引用块（markdown 引用），放进输入框当上下文；
+ * 用户自己写的那句话跟在后面，成为真正的提问。
+ */
+function discussPrompt(unit: FeedUnitView): string {
+  const lines = [`> 来自 Feed：${unit.title}`, ">"];
+  for (const line of unit.bodyMd.trim().split("\n")) lines.push(`> ${line}`);
+  if (unit.citations.length > 0) {
+    lines.push(">", "> 来源：");
+    for (const citation of unit.citations) lines.push(`> - ${citationLabel(citation.title, citation.url)} ${citation.url}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 旧版本落库的 why 是内部占位说明（「占位生成器：…」），已经写进 sqlite。
+ * 那是不该给用户看的实现细节，渲染时直接不显示，而不是原样透出。
+ */
+function visibleWhy(why: string): string {
+  return why.startsWith("占位生成器") ? "" : why;
+}
 
 export function FeedView({ visible = true }: { visible?: boolean }) {
   const { openTab } = useApp();
@@ -119,6 +142,15 @@ export function FeedView({ visible = true }: { visible?: boolean }) {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
+  };
+
+  // 「和 Rally 讨论这条」不是替用户发言：把这条作为引用 pill 放进输入框，
+  // 由用户补上自己的问题再发送。所以这里既不建会话、也不直接 send。
+  const discuss = (unit: FeedUnitView) => {
+    setError("");
+    setComposerQuote({ id: unit.id, title: unit.title, text: discussPrompt(unit) });
+    openTab("workstation");
+    setNotice("已放进输入框，补上你的问题再发送。");
   };
 
   const busy = running || Boolean(state?.running);
@@ -208,7 +240,7 @@ export function FeedView({ visible = true }: { visible?: boolean }) {
                 </div>
                 <h2 className="mt-1 text-[15.5px] font-semibold leading-snug">{unit.title}</h2>
                 <RichText text={unit.bodyMd} className="mt-1.5 text-[13.5px] leading-relaxed" />
-                {unit.why && <p className="mt-2.5 text-[12px] leading-relaxed text-faint">为什么推给你：{unit.why}</p>}
+                {visibleWhy(unit.why) && <p className="mt-2.5 text-[12px] leading-relaxed text-faint">为什么推给你：{visibleWhy(unit.why)}</p>}
                 {unit.citations.length > 0 && (
                   <div className="mt-2.5 flex flex-wrap gap-1.5">
                     {unit.citations.map((citation) => (
@@ -244,7 +276,8 @@ export function FeedView({ visible = true }: { visible?: boolean }) {
                   <button
                     type="button"
                     title="和 Rally 讨论这条"
-                    onClick={() => void react(unit, "discuss")}
+                    aria-label={`和 Rally 讨论：${unit.title}`}
+                    onClick={() => void discuss(unit)}
                     className={cn("flex h-7 w-7 items-center justify-center rounded-full text-faint transition-colors hover:bg-hover hover:text-fg", unit.reactions.includes("discuss") && "text-accent")}
                   >
                     <MessageCircle size={14} />

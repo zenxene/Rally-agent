@@ -12,10 +12,11 @@ import { IM_SOURCE_LABELS, type ImSource } from "../../../shared/connections";
 import type { ChatHeaderState, ChatDelivery } from "../../../shared/ipc";
 import type { NotificationTarget } from "../../../shared/notifications";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Settings, Search, ArrowUp, Paperclip, ListRestart, PanelRightOpen, SquarePen, ChevronRight, Square, Pause, Undo2, RotateCw, AtSign } from "lucide-react";
+import { Settings, Search, ArrowUp, Paperclip, ListRestart, PanelRightOpen, SquarePen, ChevronRight, Square, Pause, Undo2, RotateCw, AtSign, Newspaper, X } from "lucide-react";
 import type { ChatMsg, Task } from "../data";
 import type { TaskQuestionView } from "../../../shared/task";
 import { useApp } from "../store";
+import { setComposerQuote, useComposerQuote } from "../composer-quote";
 import { cn } from "../utils/cn";
 import { Button, RoundButton, IconButton, useClickOutside } from "./ui";
 import { RichText } from "./RichText";
@@ -143,6 +144,7 @@ export function ChatPanel({
 	const [actionError, setActionError] = useState<string | null>(null);
 	const action = (operation: Promise<unknown>) => { setActionError(null); void operation.catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error))); };
 	const [draft, setDraft] = useState("");
+	const quote = useComposerQuote();
 	const attachments = useAttachments(conversationId);
 	const fileInput = useRef<HTMLInputElement>(null);
 	const [sendPending, setSendPending] = useState(false);
@@ -163,6 +165,10 @@ export function ChatPanel({
 	const followTail = useRef(true);
 	const focusedNotice = useRef<number | undefined>(undefined);
 	const ta = useRef<HTMLTextAreaElement>(null);
+	// 引用 pill 塞进来之后把焦点放到输入框，用户可以立刻补自己的问题。
+	useEffect(() => {
+		if (quote) ta.current?.focus();
+	}, [quote?.id]);
 	const visibleMessages = messages.filter((message) => message.attachments?.length || message.text.trim() || message.blocks?.some(block => block.type === "text" && block.text.trim()) || message.taskRef);
 	const credentials = useCredentials();
 	const browsers = useAgentBrowsers();
@@ -262,23 +268,26 @@ export function ChatPanel({
   }, [draft]);
 
   const sending = useRef(false);
+  // 引用 pill 的正文进消息体，用户自己写的那句跟在后面；发送成功后清掉 pill。
+  const withQuote = (text: string) => (quote ? `${quote.text}${text.trim() ? `\n\n${text}` : ""}` : text);
   const send = async () => {
-    if ((!draft.trim() && !mentions.length && !attachments.items.length) || !attachments.ready || sending.current) return;
+    if ((!draft.trim() && !mentions.length && !attachments.items.length && !quote) || !attachments.ready || sending.current) return;
     setPicker(null);
     followTail.current = true;
     sending.current=true; setSendPending(true);
     const submitted = attachments.items;
     try {
-      await onSend(withTaskMentions(draft, mentions), submitted.map(item => item.resource!.id));
+      await onSend(withQuote(withTaskMentions(draft, mentions)), submitted.map(item => item.resource!.id));
       setDraft(current => current === draft ? "" : current);
       setMentions(current => current.filter(mention => !mentions.includes(mention)));
       for (const item of submitted) attachments.remove(item.id);
+      setComposerQuote(null);
       setActionError(null);
     } catch (e) { setActionError(String(e)); }
     finally { sending.current = false; setSendPending(false); }
   };
 
-  const canSend = attachments.ready && Boolean(draft.trim() || mentions.length || attachments.items.length);
+  const canSend = attachments.ready && Boolean(draft.trim() || mentions.length || attachments.items.length || quote);
   const canResumeQueue = !busy && !canSend && Boolean(inboxPaused) && queuedCount > 0;
   const composerTitle = canResumeQueue ? `继续队列（${queuedCount} 条待处理）` : busy && !canSend ? "停止回复并暂停队列" : busy ? "加入消息队列" : "发送消息";
   async function resumeQueue() {
@@ -405,6 +414,21 @@ export function ChatPanel({
               </motion.div>
             )}
           </AnimatePresence>
+
+          {/* 引用 pill：Feed 里点「和 Rally 讨论这条」塞进来的那条内容 */}
+          {quote && (
+            <div className="flex flex-wrap gap-1.5 px-1.5 pb-1.5 pt-1">
+              <motion.span layout initial={{ scale: 0.78, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.78, opacity: 0 }} transition={SPRING_JELLY}
+                className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-md-secondary-container py-0.5 pl-2.5 pr-1.5 text-[11.5px] font-medium text-md-on-secondary-container"
+                title={`来自 Feed：${quote.title}`}>
+                <Newspaper size={12} className="shrink-0 opacity-80" aria-hidden="true" />
+                <span className="max-w-56 truncate">{quote.title}</span>
+                <ActionButton type="button" aria-label="移除这条 Feed 引用" className="shrink-0 rounded-full p-0.5 text-md-on-secondary-container/75 hover:bg-md-on-secondary-container/12 hover:text-md-on-secondary-container" onClick={() => { setComposerQuote(null); ta.current?.focus(); }}>
+                  <X size={11.5} />
+                </ActionButton>
+              </motion.span>
+            </div>
+          )}
 
           <div className="flex min-w-0 items-end gap-1">
             <div className="flex h-[34px] shrink-0 items-center gap-0.5">
