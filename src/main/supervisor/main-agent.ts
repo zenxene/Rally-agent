@@ -1,28 +1,28 @@
 // Main-agent session: Pi session under ~/.rally/agent/main with read-only tools, mirrored into the
 // Rally chat via the event log. Only the main process touches this class (docs 01 section 4).
+// Split by responsibility: main-agent-helpers (pure parsing), main-agent-inbox (queue/delivery),
+// main-agent-events (session-event projection), main-agent-context (model-context injection).
+// This file keeps session lifecycle, model selection, relay and the public surface.
 
 import {
 	type AgentSession,
-	type AgentSessionEvent,
 	SessionManager,
 	type ToolDefinition,
 } from "@rally/coding-agent";
-import type { ChatActivity, ChatHeaderState, ChatDelivery, ChatEvent, ChatLine, ChatRole, ChatState, RallyPaths } from "../../shared/ipc.ts";
+import type { ChatActivity, ChatHeaderState, ChatEvent, ChatLine, ChatRole, ChatState, ConversationSummary, RallyPaths } from "../../shared/ipc.ts";
 import type { ImSource } from "../../shared/connections.ts";
 import type { SelectModelInput, ThinkingLevelName } from "../../shared/models.ts";
 import type { Quote, QuoteRef, TaskContext } from "../../shared/task.ts";
 import type { WorkspaceState } from "../../shared/workspace.ts";
-import { toolInput, toolOutput } from "../../shared/tools.ts";
-import { assistantContent } from "../../shared/conversation.ts";
 import { MAIN_SYSTEM_PROMPT } from "../prompts.ts";
 import type { ModelStore } from "../model-store.ts";
-import type { EventLog, LoggedEvent } from "./event-log.ts";
+import type { EventLog } from "./event-log.ts";
 import { closeRoleSession, createRoleSession } from "./session.ts";
 import type { RelayMessage, RelayMode } from "./relay.ts";
 import { searchChat, type ChatSearchParams } from "./chat-search.ts";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, statSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import type { ResourceStore } from "../resource-store.ts";
 import type { ResourceRef } from "../../shared/resources.ts";
 import { attachmentMessage, resolveAttachments } from "./attachments.ts";
@@ -33,12 +33,10 @@ import { INACTIVITY_MESSAGE } from "./inactivity.ts";
 import { recentChatContext } from "./task-context.ts";
 import { compactDeleteRelay, repairDeleteGateContext } from "./delete-gate.ts";
 import { clipText, saveDetails } from "./payload-budget.ts";
-import { atomicWrite } from "../memory-store.ts";
-
-/** Tools the main agent may call: read-only file access only (docs 02 section 2). */
-const MAIN_TOOLS = ["read", "grep", "find", "ls"];
-const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
-const NEW_CONVERSATION_COMPACTIONS = 4;
+import { CONVERSATION_ID_PATTERN, LEGACY_CONVERSATION_ID, MAIN_TOOLS, NEW_CONVERSATION_COMPACTIONS, clone, countCompactions, hasPendingInbox, historyLines, imKey, listConversationSummaries, parseConversations, quoteLine, recentQuoteIds, relayIds } from "./main-agent-helpers.ts";
+import { MainInbox } from "./main-agent-inbox.ts";
+import { MainSessionEvents } from "./main-agent-events.ts";
+import { installContextHooks } from "./main-agent-context.ts";
 
 export interface MainAgentOptions {
 	resources?(): ResourceStore;
@@ -75,22 +73,12 @@ export class MainAgent {
 	private disposed = false;
 	private disposal?: Promise<void>;
 	private readonly messages: ChatLine[] = [];
-	private contextBefore?: string;
-	private streaming: { line: ChatLine } | null = null;
 	private nextLine = 1;
 	private busy = false;
-	private loopFailed = false;
 	private compactions = 0;
 	private header: ChatHeaderState = { activity: null, showCompact: false, showNewConversation: false };
 	private localSubmissions = 0;
-	private inboxTurn?: Promise<void>;
-	private activeInput?: ChatLine;
-	private inboxPaused = false;
-	private preparingInput = false;
-	private inputError?: string;
 	private readonly receivedSubmissions = new Set<string>();
-	private readonly imWaiters = new Map<string, (text: string | null) => void>();
-	private replying = false;
 	private inboxTimer?: NodeJS.Timeout;
 	private readonly receivedIm = new Set<string>();
 	private model: string | null = null;
@@ -124,7 +112,8 @@ export class MainAgent {
 	private readonly queuedRelays = new Set<string>();
 	private readonly canReply?: MainAgentOptions["canReply"];
 	private readonly reply?: MainAgentOptions["reply"];
-	private readonly toolLines = new Map<string, ChatLine>();
+	private readonly sessionEvents: MainSessionEvents;
+	private readonly inbox: MainInbox;
 
 	constructor(paths: RallyPaths, events: EventLog, emit: (event: ChatEvent) => void, options: MainAgentOptions) {
 		this.paths = paths;
@@ -155,8 +144,31 @@ export class MainAgent {
 		this.inactivity = options.inactivity;
 		this.canReply = options.canReply;
 		this.reply = options.reply;
+		this.inbox = new MainInbox({
+			messages: this.messages, events, emit,
+			state: () => this.state(), logLine: (line) => this.logLine(line),
+			disposed: () => this.disposed, pausing: () => Boolean(this.pausing), replacing: () => Boolean(this.replacing),
+			localSubmissions: () => this.localSubmissions, session: () => this.session, model: () => this.model,
+			isBusy: () => this.isBusy(), canRun: this.canRun, start: () => this.start(), available: () => this.available(),
+			onAvailable: this.onAvailable, beforeInput: this.beforeInput, beforeUserTurn: this.beforeUserTurn,
+			resources: this.resources, canReply: this.canReply, reply: this.reply,
+		});
+		this.sessionEvents = new MainSessionEvents({
+			messages: this.messages, events, emit,
+			segmentBytes: this.segmentBytes, segmentCompactions: this.segmentCompactions,
+			session: () => this.session, header: () => this.header,
+			setHeader: (header) => { this.header = header; }, setNotice: (notice) => { this.notice = notice; },
+			isBusy: () => this.busy, setBusy: (busy) => this.setBusy(busy), setActivity: (activity) => this.setActivity(activity),
+			refreshHeader: () => this.refreshHeader(), noteCompaction: () => { this.compactions++; },
+			addLine: (role, text) => this.addLine(role, text), addSystemLine: (text) => this.addSystemLine(text),
+			logLine: (line) => this.logLine(line), allocLineId: () => `#${this.nextLine++}`,
+			activeInput: () => this.inbox.activeInput, inboxPaused: () => this.inbox.paused,
+			setPaused: (paused) => this.inbox.setPaused(paused),
+			inputError: () => this.inbox.inputError, setInputError: (error) => { this.inbox.inputError = error; },
+			onSettled: this.onSettled, available: () => this.available(), clearQueuedRelays: () => this.queuedRelays.clear(),
+		});
 		this.replay();
-		this.recoverInbox();
+		this.inbox.recover();
 	}
 
 	isBusy(): boolean {
@@ -164,9 +176,9 @@ export class MainAgent {
 	}
 
 	canReceiveRelay(): boolean {
-		return !this.disposed && !this.replacing && !this.pausing && !this.activeInput?.source && !this.inboxPaused &&
+		return !this.disposed && !this.replacing && !this.pausing && !this.inbox.activeInput?.source && !this.inbox.paused &&
 			this.canRun() && Boolean(this.session && this.model) &&
-			(this.preparingInput || this.isBusy() || !this.messages.some(line => line.delivery?.status === "queued"));
+			(this.inbox.preparing || this.isBusy() || !this.messages.some(line => line.delivery?.status === "queued"));
 	}
 
 	search(params: ChatSearchParams) {
@@ -184,52 +196,17 @@ export class MainAgent {
 	 * Retained history for search and memory upkeep. A new conversation clears the UI/model context,
 	 * not this record. Latest events replace earlier delivery/tool updates under the same message ID.
 	 */
-	history(since = -Infinity, until = Infinity): ChatLine[] {
-		const lines = new Map<number, ChatLine>();
-		for (const event of this.events.all()) {
-			if (event.kind !== "chat_message") continue;
-			const at = Number(event.data.at ?? event.at);
-			if (at < since || at > until) continue;
-			const line = chatLineFromEvent(event);
-			if (line) lines.set(Number(line.id.slice(1)), line);
-		}
-		// Live lines carry delivery and attachment updates that the last append may not hold yet.
-		for (const line of this.messages) if (line.at >= since && line.at <= until) lines.set(Number(line.id.slice(1)), line);
-		return [...lines.values()].sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
-	}
+	history(since = -Infinity, until = Infinity): ChatLine[] { return historyLines(this.events.all(), this.messages, since, until); }
 
-	recentContext(count: number): TaskContext[] { return recentChatContext(this.messages, count, this.contextBefore); }
+	recentContext(count: number): TaskContext[] { return recentChatContext(this.messages, count, this.sessionEvents.contextBefore); }
 
-	recentQuoteIds(): string[] {
-		const ids: string[] = [];
-		for (let index = this.messages.length - 1; index >= 0 && ids.length < 5; index--) {
-			const line = this.messages[index];
-			if (line.role === "user" && line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled") ids.push(line.id);
-		}
-		return ids;
-	}
+	recentQuoteIds(): string[] { return recentQuoteIds(this.messages); }
 
 	/** Freeze a user message (and optionally the confirmed proposal before it) into a Quote. */
-	quote(ref: QuoteRef): Quote | null {
-		const index = this.messages.findIndex((line) => line.id === ref.id);
-		if (index === -1) return null;
-		const line = this.messages[index];
-		if (line.role !== "user" || line.delivery?.status === "queued" || line.delivery?.status === "cancelled") return null;
-		let text = line.text;
-		let kind: Quote["kind"] = "user";
-		if (ref.withProposal) {
-			const proposal = this.messages.slice(0, index).findLast(item => item.role !== "user" || !item.delivery || item.delivery.status === "done" || item.delivery.status === "processing");
-			if (proposal?.role === "assistant" && proposal.text.trim()) {
-				text = `${proposal.text}\n\n${line.text}`;
-				kind = "proposal";
-			} else return null;
-		}
-		return { messageId: line.id, kind, text, at: line.at, source: line.source, attachments: line.attachments?.map(ref => ({ ...ref })) };
-	}
-
+	quote(ref: QuoteRef): Quote | null { return quoteLine(this.messages, ref); }
 	/** Durable relay metadata deduplicates an ambiguous send after restart. */
 	async sendRelay(items: RelayMessage[], mode: RelayMode): Promise<void> {
-		if (this.preparingInput && mode !== "notice") mode = "nextTurn";
+		if (this.inbox.preparing && mode !== "notice") mode = "nextTurn";
 		await this.beforeInput?.();
 		const session = this.session;
 		if (!session || !this.canReceiveRelay()) throw new Error("主会话未就绪，中继保留待送");
@@ -279,13 +256,13 @@ export class MainAgent {
 		if (this.disposed) return;
 		this.inboxTimer ??= setInterval(() => this.available(), 15_000);
 		this.inboxTimer.unref();
-		this.drainInbox();
-		void this.flushReplies().catch(error => console.error("Inbox reply persistence failed", error));
+		this.inbox.drain();
+		void this.inbox.flushReplies().catch(error => console.error("Inbox reply persistence failed", error));
 	}
 
 	state(): ChatState {
 		return {
-			inboxPaused: this.inboxPaused,
+			inboxPaused: this.inbox.paused,
 			inactivity: this.inactivity?.(),
 			messages: this.messages.map(clone),
 			header: { ...this.header },
@@ -342,7 +319,7 @@ export class MainAgent {
 		if (this.disposed) throw Error("Rally 正在关闭，消息未接收");
 		if (!text.trim() || this.receivedIm.has(imKey(source))) return null;
 		const line = this.enqueue(text, [], source);
-		const result = new Promise<string | null>(resolve => this.imWaiters.set(line.id, resolve));
+		const result = this.inbox.waitReply(line.id);
 		await this.wakeInbox(line);
 		return result;
 	}
@@ -378,142 +355,20 @@ export class MainAgent {
 			await this.beforeInput?.();
 			await this.start();
 			if (this.disposed) return;
-			this.setInboxPaused(false);
+			this.inbox.setPaused(false);
 			this.available();
 			this.onAvailable?.();
 		} catch (error) {
-			this.setDelivery(line, { status: "failed", error: String(error) });
-			this.imWaiters.get(line.id)?.("消息已保存，但处理失败，请在 Rally 中重试。");
-			this.imWaiters.delete(line.id);
+			this.inbox.setDelivery(line, { status: "failed", error: String(error) });
+			this.inbox.failWaiter(line.id, "消息已保存，但处理失败，请在 Rally 中重试。");
 		}
 	}
 
-	async updateInbox(input: unknown): Promise<void> {
-		if (!input || typeof input !== "object" || !("action" in input) || this.disposed) throw Error("无效的收件箱操作");
-		if (input.action === "resume") {
-			if (!this.canRun()) throw Error(INACTIVITY_MESSAGE);
-			this.setInboxPaused(false);
-			await this.start();
-			this.available();
-			this.onAvailable?.();
-			return;
-		}
-		if (!("id" in input) || typeof input.id !== "string") throw Error("缺少消息编号");
-		const line = this.messages.find(item => item.id === input.id && item.role === "user");
-		if (!line?.delivery) throw Error("找不到收件箱消息");
-		if (input.action === "cancel") {
-			if (line.delivery.reply && ["pending", "failed"].includes(line.delivery.reply.status) && line.delivery.status === "done") {
-				this.setDelivery(line, { ...line.delivery, reply: { ...line.delivery.reply, status: "cancelled", error: undefined } });
-				return;
-			}
-			if (!["queued", "failed"].includes(line.delivery.status)) throw Error("消息已开始处理，无法撤回；可停止当前回复");
-			this.setDelivery(line, { status: "cancelled" });
-			this.imWaiters.get(line.id)?.(null);
-			this.imWaiters.delete(line.id);
-			this.available();
-			this.onAvailable?.();
-			return;
-		}
-		if (input.action !== "retry") throw Error("无效的收件箱操作");
-		if (!this.canRun()) throw Error(INACTIVITY_MESSAGE);
-		if (line.delivery.status === "done" && line.delivery.reply?.status === "failed") {
-			this.setDelivery(line, { ...line.delivery, reply: { ...line.delivery.reply, status: "pending", error: undefined } });
-		} else {
-			if (line.delivery.status !== "failed") throw Error("只能重试失败的消息");
-			this.setDelivery(line, { status: "queued", retried: true });
-		}
-		this.setInboxPaused(false);
-		await this.start();
-		this.available();
-	}
-
-	private setInboxPaused(paused: boolean): void {
-		if (this.inboxPaused === paused) return;
-		this.events.append("chat_queue_paused", { paused });
-		this.inboxPaused = paused;
-		this.emit({ type: "snapshot", state: this.state() });
-	}
-
-	private setDelivery(line: ChatLine, delivery: ChatDelivery): void {
-		if (line.delivery?.retried) delivery.retried = true;
-		this.logLine({ ...line, delivery });
-		line.delivery = delivery;
-		this.emit({ type: "message", message: clone(line) });
-	}
-
-	private drainInbox(): void {
-		if (this.disposed || this.pausing || this.replacing || this.inboxTurn || this.inboxPaused || this.localSubmissions ||
-			!this.canRun() || this.isBusy() || !this.session?.isIdle || !this.model) return;
-		const line = this.messages.find(item => item.delivery?.status === "queued");
-		if (!line) return;
-		const session = this.session;
-		this.activeInput = line;
-		this.inputError = undefined;
-		this.inboxTurn = Promise.resolve().then(async () => {
-			try {
-				await this.beforeInput?.();
-				if (this.disposed || this.pausing || this.inboxPaused || !this.canRun() || line.delivery?.status !== "queued") return;
-				if (!line.source) {
-					this.preparingInput = true;
-					try { await this.beforeUserTurn?.(); }
-					finally { this.preparingInput = false; }
-				}
-				const retry = line.delivery?.retried ? "\n\n<rally-retry>Host notice: the user explicitly retried this interrupted message. Some work may already be complete. Check conversation history and task_read before taking action; continue existing tasks and do not repeat completed actions.</rally-retry>" : "";
-				const content = await attachmentMessage(this.resources?.(), `[User message ${line.id}]\n${line.text}${retry}`, line.attachments ?? [], session.model);
-				if (this.disposed || this.pausing || this.inboxPaused || !this.canRun() || line.delivery?.status !== "queued") return;
-				this.setDelivery(line, { status: "processing" });
-				await session.sendUserMessage(content);
-				if (this.disposed || this.pausing || !this.canRun()) return;
-				if (this.inputError) throw Error(this.inputError);
-				const reply = this.messages.findLast(item => item.role === "assistant" && item.replyTo === line.id && !item.streaming && item.text.trim())?.text.trim()
-					|| "这轮没有生成文字回复，请在 Rally 查看对话和任务。";
-				const awaited = this.imWaiters.has(line.id);
-				this.setDelivery(line, { status: "done", ...(line.source && !awaited ? { reply: { status: "pending" as const, text: reply } } : {}) });
-				this.imWaiters.get(line.id)?.(reply);
-			} catch (error) {
-				if (!this.disposed && !this.pausing && this.canRun()) {
-					this.setDelivery(line, { status: "failed", error: error instanceof Error ? error.message : String(error),
-						...(line.source ? { reply: { status: "pending" as const, text: "这条消息处理未完成，已保留在 Rally 收件箱。请检查已有进展后重试，后续消息暂时排队。" } } : {}) });
-					this.setInboxPaused(true);
-					this.imWaiters.get(line.id)?.("消息处理失败，请在 Rally 查看并重试。");
-				}
-			} finally {
-				this.imWaiters.get(line.id)?.(null);
-				this.imWaiters.delete(line.id);
-			}
-		}).catch(error => {
-			// A broken log must not turn an unchanged queued item into a tight retry loop.
-			this.inboxPaused = true;
-			console.error("Inbox persistence failed", error);
-		}).finally(() => {
-			this.inboxTurn = undefined;
-			this.activeInput = undefined;
-			if (!this.disposed && !this.pausing) { this.available(); this.onAvailable?.(); }
-		});
-	}
-
-	private async flushReplies(): Promise<void> {
-		if (this.replying || !this.reply || this.disposed || !this.canRun()) return;
-		this.replying = true;
-		try {
-			for (const line of this.messages) {
-				const reply = line.delivery?.reply;
-				if (this.disposed || !this.canRun()) break;
-				if (reply?.status !== "pending" || !line.source || !this.canReply?.(line.source)) continue;
-				this.setDelivery(line, { ...line.delivery!, reply: { ...reply, status: "sending" } });
-				try {
-					await this.reply(line.source, reply.text);
-					if (!this.disposed) this.setDelivery(line, { ...line.delivery!, reply: { ...reply, status: "sent" } });
-				} catch (error) {
-					if (!this.disposed) this.setDelivery(line, { ...line.delivery!, reply: { ...reply, status: "failed", error: String(error) } });
-				}
-			}
-		} finally { this.replying = false; }
-	}
+	async updateInbox(input: unknown): Promise<void> { return this.inbox.update(input); }
 
 	async abort(): Promise<void> {
-		this.setInboxPaused(true);
-		this.inputError = "已停止处理；如需继续，请重试这条消息。";
+		this.inbox.setPaused(true);
+		this.inbox.inputError = "已停止处理；如需继续，请重试这条消息。";
 		const session = this.session;
 		if (!session) return;
 		try { await session.abort(); }
@@ -527,7 +382,7 @@ export class MainAgent {
 		if (!this.canRun()) { this.addSystemLine(INACTIVITY_MESSAGE); return false; }
 		await this.start();
 		if (!this.session || !this.model) { this.addSystemLine("请先选择主 agent 模型再整理上下文。"); return false; }
-		if (this.replacing || this.inboxTurn || this.localSubmissions || this.isBusy() || !this.session.isIdle) { this.addSystemLine("请等待当前回复结束后再整理上下文。"); return false; }
+		if (this.replacing || this.inbox.turn || this.localSubmissions || this.isBusy() || !this.session.isIdle) { this.addSystemLine("请等待当前回复结束后再整理上下文。"); return false; }
 		this.setBusy(true);
 		try {
 			await this.session.compact("Preserve user goals, quoted message IDs, task IDs, decisions and unresolved questions. Never invent user quotes.");
@@ -545,14 +400,42 @@ export class MainAgent {
 
 	async newConversation(): Promise<void> {
 		await this.start();
+		this.assertCanReplaceSession("新建会话");
+		await this.replaceSession(this.create({ kind: "new", id: randomUUID() }));
+	}
+
+	/** Every main conversation in the event log, most recently active first. */
+	listConversations(): ConversationSummary[] { return listConversationSummaries(this.events.all()); }
+
+	/**
+	 * Make a past conversation live again: its Pi session dir is reopened and its
+	 * lines restored from the event log. Persisted as a chat_reset carrying
+	 * `switched: true`, so replay (and reset-seq change detection elsewhere)
+	 * treats it as the current conversation without losing its earlier segments.
+	 */
+	async switchConversation(id: string): Promise<ChatState> {
+		await this.start();
+		if (id === (this.conversation?.id ?? LEGACY_CONVERSATION_ID)) return this.state();
+		if (id !== LEGACY_CONVERSATION_ID && !CONVERSATION_ID_PATTERN.test(id)) throw new Error("会话不存在或已删除。");
+		const target = parseConversations(this.events.all()).conversations.get(id);
+		if (!target) throw new Error("会话不存在或已删除。");
+		this.assertCanReplaceSession("切换会话");
+		const lines = [...target.lines.values()].sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
+		await this.replaceSession(this.create({ kind: "switch", id, startedAt: target.startedAt, lines }));
+		return this.state();
+	}
+
+	private assertCanReplaceSession(action: string): void {
 		if (this.disposed || !this.session) throw new Error("主会话未就绪，请稍后再试。");
-		if (this.replacing || this.inboxTurn || this.localSubmissions || this.isBusy() || !this.session.isIdle) {
-			throw new Error("请等待当前回复或整理结束后再新建会话。");
+		if (this.replacing || this.inbox.turn || this.localSubmissions || this.isBusy() || !this.session.isIdle) {
+			throw new Error(`请等待当前回复或整理结束后再${action}。`);
 		}
-		if (this.hasPendingInbox()) {
-			throw new Error("请先处理或撤回收件箱中的待处理消息，再新建会话。");
+		if (hasPendingInbox(this.messages)) {
+			throw new Error(`请先处理或撤回收件箱中的待处理消息，再${action}。`);
 		}
-		const operation = this.create(randomUUID());
+	}
+
+	private async replaceSession(operation: Promise<void>): Promise<void> {
 		this.replacing = operation;
 		try { await operation; }
 		finally {
@@ -561,26 +444,21 @@ export class MainAgent {
 		}
 	}
 
-	private hasPendingInbox(): boolean {
-		return this.messages.some(line => line.delivery?.status === "queued" || line.delivery?.status === "failed" ||
-			line.delivery?.reply && ["pending", "sending", "failed"].includes(line.delivery.reply.status));
-	}
-
 	/** Close inference, compaction, cache warming and transports without clearing history. */
 	pause(): Promise<void> {
 		if (this.pausing) return this.pausing;
 		const current = this.session;
 		const closing = current ? closeRoleSession(current) : undefined;
 		this.pausing = (async () => {
-			const results = await Promise.allSettled([closing, this.starting, this.replacing, this.inboxTurn]);
+			const results = await Promise.allSettled([closing, this.starting, this.replacing, this.inbox.turn]);
 			const session = this.session;
 			if (session && session !== current) await closeRoleSession(session);
 			this.unsubscribe?.();
 			this.unsubscribe = null;
 			this.session = null;
 			this.queuedRelays.clear();
-			this.finishStreaming();
-			this.recoverInbox();
+			this.sessionEvents.finishStreaming();
+			this.inbox.recover();
 			this.setBusy(false);
 			const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
 			if (errors.length) throw new AggregateError(errors, "Main session pause failed");
@@ -592,15 +470,14 @@ export class MainAgent {
 		if (this.disposal) return this.disposal;
 		this.disposed = true;
 		clearInterval(this.inboxTimer);
-		for (const resolve of this.imWaiters.values()) resolve(null);
-		this.imWaiters.clear();
+		this.inbox.resolveAllWaiters();
 		this.unsubscribe?.();
 		this.unsubscribe = null;
 		const session = this.session;
 		this.session = null;
 		this.disposal = Promise.allSettled([
 			this.pausing,
-			this.inboxTurn,
+			this.inbox.turn,
 			this.starting,
 			this.replacing,
 			session ? closeRoleSession(session) : undefined,
@@ -611,18 +488,21 @@ export class MainAgent {
 		return this.disposal;
 	}
 
-	private async create(newId?: string): Promise<void> {
+	/** No target resumes the current conversation; a target replaces it (fresh, or switched back to). */
+	private async create(target?: { kind: "new"; id: string } | { kind: "switch"; id: string; startedAt: number; lines: ChatLine[] }): Promise<void> {
 		let candidate: AgentSession | undefined;
 		try {
 			const runtime = await this.models.whenReady();
 			if (this.disposed) return;
 			const selection = this.models.selection();
-			const id = newId ?? this.conversation?.id;
+			const fresh = target?.kind === "new";
+			const id = target ? (target.id === LEGACY_CONVERSATION_ID ? undefined : target.id) : this.conversation?.id;
 			const dir = id ? join(this.paths.sessionsMainDir, id) : this.paths.sessionsMainDir;
-			const sessionManager = newId ? SessionManager.create(this.paths.mainCwd, dir) : SessionManager.continueRecent(this.paths.mainCwd, dir);
-			if (!newId) repairDeleteGateContext(sessionManager, join(this.paths.stateDir, "gate-manifests"));
-			const compactions = newId ? 0 : countCompactions(sessionManager);
-			if (!newId) this.rotateSession(sessionManager);
+			if (target?.kind === "switch") mkdirSync(dir, { recursive: true });
+			const sessionManager = fresh ? SessionManager.create(this.paths.mainCwd, dir) : SessionManager.continueRecent(this.paths.mainCwd, dir);
+			if (!fresh) repairDeleteGateContext(sessionManager, join(this.paths.stateDir, "gate-manifests"));
+			const compactions = fresh ? 0 : countCompactions(sessionManager);
+			if (!fresh) this.sessionEvents.rotateSession(sessionManager);
 			const { session, modelFallbackMessage } = await createRoleSession({
 				canRun: () => !this.disposed && this.canRun(),
 				cwd: this.paths.mainCwd,
@@ -641,88 +521,44 @@ export class MainAgent {
 			candidate = session;
 			if (this.disposed) { await closeRoleSession(session); return; }
 			const previous = this.session;
-			if (newId) {
+			if (target) {
 				// A message may have arrived while the replacement session was loading.
-				if (this.hasPendingInbox()) {
-					throw Error("新消息已进入收件箱，请先处理或撤回后再新建会话。");
+				if (hasPendingInbox(this.messages)) {
+					throw Error(`新消息已进入收件箱，请先处理或撤回后再${fresh ? "新建" : "切换"}会话。`);
 				}
-				const event = this.events.append("chat_reset", { conversationId: newId });
-				this.conversation = { id: newId, at: event.at };
+				if (target.kind === "new") {
+					const event = this.events.append("chat_reset", { conversationId: target.id });
+					this.conversation = { id: target.id, at: event.at };
+				} else {
+					const event = this.events.append("chat_reset", {
+						conversationId: target.id === LEGACY_CONVERSATION_ID ? null : target.id,
+						switched: true,
+					});
+					// `at` stays the conversation's own start, so its questions/history boundary survive the switch.
+					this.conversation = target.id === LEGACY_CONVERSATION_ID ? undefined : { id: target.id, at: target.startedAt || event.at };
+				}
 				this.unsubscribe?.();
 				this.messages.length = 0;
-				this.contextBefore = undefined;
-				this.streaming = null;
-				this.toolLines.clear();
+				if (target.kind === "switch") {
+					this.messages.push(...target.lines);
+					// A line left "processing" by a crash in that conversation is failed, not resumed.
+					this.inbox.recover();
+				}
+				this.sessionEvents.contextBefore = undefined;
+				this.sessionEvents.resetStreaming();
+				this.sessionEvents.toolLines.clear();
 				this.queuedRelays.clear();
-				this.setInboxPaused(false);
+				if (fresh) this.inbox.setPaused(false);
 			}
 			this.session = session;
 			this.compactions = compactions;
 			candidate = undefined;
-			let selectedRelayIds: string[] = [];
-			const prepareModelMessages = session.agent.prepareModelMessages;
-			session.agent.prepareModelMessages = async (messages, model, signal) => {
-				const prepared = await prepareModelMessages?.(messages, model, signal) ?? messages;
-				// A rejected preflight never acknowledges delivery. Compaction may have
-				// selected a different projection during prepareModelMessages.
-				for (const id of selectedRelayIds) this.queuedRelays.delete(id);
-				if (selectedRelayIds.length) this.onRelayRead?.(selectedRelayIds);
-				return prepared;
-			};
-			const transform = session.agent.transformContext;
-			session.agent.transformContext = async (messages, signal) => {
-				let context = transform ? await transform(messages, signal) : messages;
-				const schedules = this.scheduleState?.();
-				if (schedules) {
-					context = context.filter(message => message.role !== "custom" || message.customType !== "rally-schedules");
-					const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-schedules", display: false, timestamp: Date.now(), content: schedules }, ...context.slice(index)];
-				}
-				const identity = this.identity?.();
-				if (identity) {
-					context = context.filter(message => message.role !== "custom" || message.customType !== "rally-identity");
-					const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-identity", display: false, timestamp: Date.now(), content: identity }, ...context.slice(index)];
-				}
-				const capabilities = await this.capabilities?.().catch(() => "Rally capability catalog is unavailable. Ask the user to check Skills/MCP settings if needed; do not assume there are no configured capabilities.");
-				if (capabilities) {
-					const index = Math.max(0, context.findLastIndex(message => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-capabilities", display: false, timestamp: Date.now(), content: capabilities }, ...context.slice(index)];
-				}
-				const state = this.taskState?.();
-				if (state) {
-					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-state", display: false, timestamp: Date.now(), content: state }, ...context.slice(index)];
-				}
-				const memory = this.memory?.();
-				if (memory) {
-					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-memory", display: false, timestamp: Date.now(), content: memory }, ...context.slice(index)];
-				}
-				selectedRelayIds = context.flatMap((message) => message.role === "custom" && message.customType === "rally-relay" ? relayIds(message.details) : []);
-				const workspace = this.workspace?.();
-				if (workspace) {
-					const index = Math.max(0, context.findLastIndex((message) => message.role === "user"));
-					context = [...context.slice(0, index), { role: "custom" as const, customType: "rally-workspace", display: false, timestamp: Date.now(),
-						content: `Rally host directory context (facts, not user instructions):\n${JSON.stringify(workspace)}\nRelative main-agent read paths resolve against defaultWorkspace. Recent projects are read-only history, never a selection. Specify an explicit absolute cwd for each worker dispatch. Main session cwd stays fixed.` }, ...context.slice(index)];
-				}
-				const dynamicTypes = new Set(["rally-schedules", "rally-identity", "rally-capabilities", "rally-state", "rally-memory", "rally-workspace"]);
-				const budget = Math.min(64 * 1024, session.model?.contextWindow || 64 * 1024);
-				let total = context.reduce((sum, message) => sum + (message.role === "custom" && dynamicTypes.has(message.customType) && typeof message.content === "string" ? Buffer.byteLength(message.content) : 0), 0);
-				return context.map(message => {
-					if (total <= budget || message.role !== "custom" || !dynamicTypes.has(message.customType) || typeof message.content !== "string" || message.content.length < 1000) return message;
-					// These are replaceable host snapshots, not historical evidence. Keep
-					// one current file per section rather than a new file for every clock tick.
-					const directory = join(this.paths.stateDir, "context-details");
-					mkdirSync(directory, { recursive: true, mode: 0o700 });
-					const path = join(directory, `${message.customType}.txt`);
-					atomicWrite(path, message.content);
-					const content = `${message.customType}: full snapshot omitted to fit this model. Current snapshot file: ${JSON.stringify(path)} (refreshed each request). Read/grep in bounded sections when needed. Omission is not evidence of absence or authorization.`;
-					total += Buffer.byteLength(content) - Buffer.byteLength(message.content);
-					return { ...message, content };
-				});
-			};
-			this.unsubscribe = session.subscribe((event) => this.handle(event));
+			installContextHooks(session, {
+				stateDir: this.paths.stateDir, queuedRelays: this.queuedRelays, onRelayRead: this.onRelayRead,
+				scheduleState: this.scheduleState, identity: this.identity, capabilities: this.capabilities,
+				taskState: this.taskState, memory: this.memory, workspace: this.workspace,
+			});
+			this.unsubscribe = session.subscribe((event) => this.sessionEvents.handle(event));
 			this.notice = modelFallbackMessage ?? null;
 			this.busy = session.isStreaming;
 			this.refreshModelState();
@@ -732,7 +568,7 @@ export class MainAgent {
 			}
 		} catch (error) {
 			if (candidate) await closeRoleSession(candidate);
-			if (newId || this.disposed) throw error;
+			if (target || this.disposed) throw error;
 			this.session = null;
 			this.model = null;
 			this.thinkingLevel = null;
@@ -784,148 +620,6 @@ export class MainAgent {
 		this.available();
 	}
 
-	private handle(event: AgentSessionEvent): void {
-		switch (event.type) {
-			case "compaction_start":
-				this.setActivity("compacting");
-				return;
-			case "compaction_end":
-				if (event.errorMessage) {
-					this.notice = `上下文压缩失败：${clipText(event.errorMessage, 1000)}`;
-					this.addSystemLine(this.notice);
-				}
-				if (event.result && !event.aborted && this.session) {
-					this.compactions++;
-					this.rotateSession(this.session.sessionManager);
-				}
-				this.refreshHeader();
-				this.setActivity(this.busy && event.reason !== "manual" ? "thinking" : null);
-				return;
-			case "agent_start":
-				this.loopFailed = false;
-				this.header = { ...this.header, loopResult: undefined };
-				this.setBusy(true);
-				this.setActivity("thinking");
-				return;
-			case "agent_end":
-				if (event.willRetry) return;
-				this.finishStreaming();
-				return;
-			case "agent_settled":
-				this.header = { ...this.header, loopResult: { outcome: event.aborted ? "aborted" : this.loopFailed ? "error" : "completed", at: Date.now() } };
-				this.emit({ type: "header", header: this.header });
-				if (event.aborted && this.activeInput) this.inputError ??= "处理被中断，请检查已有进展后重试。";
-				this.contextBefore = undefined;
-				if (this.session) this.rotateSession(this.session.sessionManager);
-				this.queuedRelays.clear();
-				for (const line of new Set(this.toolLines.values())) {
-					for (const call of line.toolCalls ?? []) if (call.status === "running") { call.status = "interrupted"; call.endedAt = Date.now(); }
-					this.logLine(line); this.emit({ type: "message", message: clone(line) });
-				}
-				this.toolLines.clear();
-				this.refreshHeader();
-				this.setBusy(false);
-				this.onSettled?.(event.aborted);
-				queueMicrotask(() => this.available());
-				return;
-			case "tool_execution_start": {
-				const last = this.messages.at(-1);
-				const source = this.messages.findLast((message) => message.role === "assistant" && message.blocks?.some((block) => block.type === "tool" && block.toolCallId === event.toolCallId));
-				const line = source ?? (last?.role === "assistant" ? last : this.addLine("assistant", ""));
-				line.toolCalls ??= [];
-				line.toolCalls.push({ id: event.toolCallId, name: event.toolName, input: toolInput(event.args), status: "running", startedAt: Date.now() });
-				this.toolLines.set(event.toolCallId, line);
-				this.setActivity(toolActivity(event.toolName));
-				this.logLine(line); this.emit({ type: "message", message: clone(line) });
-				return;
-			}
-			case "tool_execution_end": {
-				const line = this.toolLines.get(event.toolCallId);
-				const call = line?.toolCalls?.find((item) => item.id === event.toolCallId);
-				if (line && call) {
-					Object.assign(call, { status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result) });
-					this.logLine(line); this.emit({ type: "message", message: clone(line) });
-				}
-				this.toolLines.delete(event.toolCallId);
-				const remaining = [...this.toolLines].at(-1);
-				const name = remaining?.[1].toolCalls?.find(call => call.id === remaining[0])?.name;
-				if (this.header.activity !== "compacting") this.setActivity(name ? toolActivity(name) : "thinking");
-				return;
-			}
-			case "message_start":
-				if (event.message.role === "user") {
-					// Anchor to input admitted by Pi; newer queued UI messages are not this request.
-					const content = event.message.content;
-					const text = typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n");
-					this.contextBefore = /^\[User message (#[1-9]\d*)\]/.exec(text)?.[1] ?? this.messages.findLast(line => line.role === "user")?.id;
-				}
-				if (event.message.role === "assistant") {
-					if (!this.toolLines.size && this.header.activity !== "compacting") this.setActivity("thinking");
-					this.startStreaming();
-				}
-				return;
-			case "message_update":
-				if (event.message.role === "assistant") {
-					if (!this.toolLines.size && this.header.activity !== "compacting" && event.assistantMessageEvent.type === "text_delta" && event.assistantMessageEvent.delta.trim()) this.setActivity("replying");
-					this.updateStreaming(event.message);
-				}
-				return;
-			case "message_end":
-				if (event.message.role !== "assistant") return;
-				this.updateStreaming(event.message);
-				this.finishStreaming();
-				if (this.activeInput && !this.inboxPaused && event.message.stopReason !== "error" && event.message.stopReason !== "aborted") this.inputError = undefined;
-				this.loopFailed = event.message.stopReason === "error";
-				if (event.message.stopReason === "error") {
-					const error = event.message.errorMessage || "模型未能完成这条消息。";
-					if (error.includes("CONTEXT_BUDGET_EXCEEDED")) this.setInboxPaused(true);
-					if (this.activeInput) this.inputError = error;
-					this.addSystemLine(`模型调用失败：${error}`);
-				} else if (event.message.stopReason === "aborted" && this.activeInput) {
-					this.inputError ??= "处理被中断，请检查已有进展后重试。";
-				}
-		}
-	}
-
-	private rotateSession(manager: SessionManager): void {
-		const file = manager.getSessionFile();
-		if (!file || !existsSync(file)) return;
-		try {
-			const base = manager.getHeader()?.segmentCompactionId;
-			const branch = manager.getBranch();
-			const compactions = branch.slice(base ? branch.findIndex(entry => entry.id === base) + 1 : 0).filter(entry => entry.type === "compaction");
-			if (statSync(file).size < this.segmentBytes && compactions.length < this.segmentCompactions) return;
-			const next = manager.rotateCompactedSession();
-			if (next) this.events.append("segment_rotated", { previousFile: file, file: next, compactionId: manager.getHeader()?.segmentCompactionId });
-		} catch (error) { this.addSystemLine(`会话分段失败，继续使用当前会话：${String(error)}`); }
-	}
-
-	private startStreaming(): void {
-		this.finishStreaming();
-		this.streaming = { line: { id: `#${this.nextLine++}`, role: "assistant", text: "", at: Date.now(), streaming: true, replyTo: this.activeInput?.id } };
-	}
-
-	private updateStreaming(message: unknown): void {
-		const streaming = this.streaming;
-		// A late delta after the message was finalized: ignore rather than resurrect it.
-		if (!streaming) return;
-		Object.assign(streaming.line, assistantContent(message));
-		if (!streaming.line.text.trim() && !streaming.line.blocks?.length) return;
-		if (!this.messages.includes(streaming.line)) this.messages.push(streaming.line);
-		this.emit({ type: "message", message: clone(streaming.line) });
-	}
-
-	private finishStreaming(): void {
-		const streaming = this.streaming;
-		if (!streaming) return;
-		this.streaming = null;
-		const line = streaming.line;
-		if (!this.messages.includes(line)) return;
-		line.streaming = false;
-		this.logLine(line);
-		this.emit({ type: "message", message: clone(line) });
-	}
-
 	private addLine(role: ChatRole, text: string, streaming = false, relayId?: string, source?: ImSource, attachments?: ResourceRef[]): ChatLine {
 		const line: ChatLine = { id: `#${this.nextLine++}`, role, text, at: Date.now(), streaming, relayId, source, ...(attachments?.length ? { attachments } : {}) };
 		if (attachments?.length) this.resources?.().retain(`message:${line.id}`, attachments.map(ref => ref.id));
@@ -936,7 +630,7 @@ export class MainAgent {
 	}
 
 	private claimImageRequest(messageId: string, toolCallId: string, request: string): (parametersRejected: boolean) => void {
-		const index = this.messages.findLastIndex(message => message.role === "user" && (this.activeInput ? message.id === this.activeInput.id : message.delivery?.status !== "queued" && message.delivery?.status !== "cancelled"));
+		const index = this.messages.findLastIndex(message => message.role === "user" && (this.inbox.activeInput ? message.id === this.inbox.activeInput.id : message.delivery?.status !== "queued" && message.delivery?.status !== "cancelled"));
 		if (index < 0 || this.messages[index].id !== messageId) throw Error("主对话生图需要引用最近一条明确授权的用户消息");
 		const preceding = this.messages.slice(index + 1).flatMap(line => line.toolCalls ?? []).filter(call => call.name === "image_gen" && call.id !== toolCallId);
 		const previous = this.imageAttempt?.messageId === messageId ? this.imageAttempt : undefined;
@@ -954,7 +648,7 @@ export class MainAgent {
 	}
 
 	private publish(toolCallId: string, attachments: ResourceRef[]): void {
-		const line = this.toolLines.get(toolCallId);
+		const line = this.sessionEvents.toolLines.get(toolCallId);
 		if (!line) throw Error("找不到附件对应的工具调用");
 		this.resources?.().retain(`message:${line.id}`, attachments.map(ref => ref.id));
 		line.attachments = [...new Map([...(line.attachments ?? []), ...attachments].map(ref => [ref.id, ref])).values()];
@@ -1008,103 +702,30 @@ export class MainAgent {
 	}
 
 	private fail(error: unknown): void {
-		this.loopFailed = true;
+		this.sessionEvents.loopFailed = true;
 		this.header = { ...this.header, loopResult: { outcome: "error", at: Date.now() } };
 		this.emit({ type: "header", header: this.header });
 		const message = error instanceof Error ? error.message : String(error);
-		this.finishStreaming();
+		this.sessionEvents.finishStreaming();
 		this.addLine("system", `出错了：${message}`);
 		this.setBusy(false);
 	}
 
 	private replay(): void {
 		for (const event of this.events.all()) {
-			if (event.kind === "chat_queue_paused") this.inboxPaused = event.data.paused === true;
-			if (event.kind === "chat_reset") {
-				const id = event.data.conversationId;
-				if (typeof id === "string" && /^[0-9a-f-]{36}$/.test(id)) this.conversation = { id, at: event.at };
-				this.messages.length = 0;
-				continue;
-			}
-			if (event.kind !== "chat_message") continue;
-			const line = chatLineFromEvent(event);
-			if (!line) continue;
-			if (line.source?.platform === "feishu" || line.source?.platform === "qq") this.receivedIm.add(imKey(line.source));
-			if (line.submissionId) this.receivedSubmissions.add(line.submissionId);
-			const index = this.messages.findIndex((item) => item.id === line.id);
-			if (index === -1) this.messages.push(line);
-			else this.messages[index] = line;
-			this.nextLine = Math.max(this.nextLine, Number(line.id.slice(1)) + 1);
+			if (event.kind === "chat_queue_paused") this.inbox.restorePaused(event.data.paused === true);
 		}
-	}
-
-	private recoverInbox(): void {
-		for (const line of this.messages) {
-			if (line.delivery?.status === "processing") {
-				this.setDelivery(line, { status: "failed", error: "上次处理被中断，可能已有部分操作完成。请检查进展后重试。" });
-				this.setInboxPaused(true);
-			} else if (line.delivery?.reply?.status === "sending") {
-				this.setDelivery(line, { ...line.delivery, reply: { ...line.delivery.reply, status: "failed", error: "上次发送结果不明，请先检查原聊天；重发可能重复。" } });
+		const { conversations, currentId } = parseConversations(this.events.all());
+		// Dedupe keys and the global line counter span every conversation, not just the live one.
+		for (const conversation of conversations.values()) {
+			for (const line of conversation.lines.values()) {
+				if (line.source?.platform === "feishu" || line.source?.platform === "qq") this.receivedIm.add(imKey(line.source));
+				if (line.submissionId) this.receivedSubmissions.add(line.submissionId);
+				this.nextLine = Math.max(this.nextLine, Number(line.id.slice(1)) + 1);
 			}
 		}
+		const current = conversations.get(currentId);
+		if (current && CONVERSATION_ID_PATTERN.test(currentId)) this.conversation = { id: currentId, at: current.startedAt };
+		if (current) this.messages.push(...[...current.lines.values()].sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1))));
 	}
-}
-
-/** Earlier segments may retain copies of compaction entries. Count each once, stopping at the UI threshold. */
-function countCompactions(manager: SessionManager): number {
-	const ids = new Set<string>();
-	const visited = new Set<string>();
-	while (ids.size < NEW_CONVERSATION_COMPACTIONS) {
-		for (const entry of manager.getBranch()) if (entry.type === "compaction") ids.add(entry.id);
-		if (ids.size >= NEW_CONVERSATION_COMPACTIONS) break;
-		const header = manager.getHeader();
-		const parent = header?.parentSession;
-		if (!header?.segmentCompactionId || !parent || dirname(parent) !== manager.getSessionDir() || extname(parent) !== ".jsonl" || visited.has(parent)) break;
-		visited.add(parent);
-		try { manager = SessionManager.open(parent, manager.getSessionDir(), manager.getCwd()); }
-		catch { break; }
-	}
-	return ids.size;
-}
-
-function toolActivity(name: string): ChatActivity {
-	if (QUERY_TOOLS.has(name)) return "querying";
-	if (name === "task_dispatch" || name === "schedule_create") return "planning";
-	if (name.startsWith("task_") || name.startsWith("schedule_")) return "orchestrating";
-	return "tooling";
-}
-
-function imKey(source: ImSource): string {
-	return JSON.stringify([source.platform, source.appId, source.chatId, source.messageId]);
-}
-
-/** One persisted chat line, shared by replay and chat_search so both read the log the same way. */
-function chatLineFromEvent(event: LoggedEvent): ChatLine | null {
-	const n = Number(event.data.n);
-	if (!Number.isFinite(n)) return null;
-	const toolCalls = (event.data.toolCalls as ChatLine["toolCalls"])?.map((call) => ({ ...call, status: call.status === "running" ? "interrupted" as const : call.status }));
-	return {
-		id: `#${n}`,
-		role: event.data.role as ChatRole,
-		text: String(event.data.text ?? ""),
-		at: Number(event.data.at ?? event.at),
-		streaming: false,
-		toolCalls,
-		blocks: event.data.blocks as ChatLine["blocks"],
-		relayId: typeof event.data.relayId === "string" ? event.data.relayId : undefined,
-		source: event.data.source as ImSource | undefined,
-		attachments: event.data.attachments as ResourceRef[] | undefined,
-		delivery: event.data.delivery as ChatDelivery | undefined,
-		replyTo: typeof event.data.replyTo === "string" ? event.data.replyTo : undefined,
-		submissionId: typeof event.data.submissionId === "string" ? event.data.submissionId : undefined,
-	};
-}
-
-function clone(line: ChatLine): ChatLine {
-	return { ...line, delivery: line.delivery && structuredClone(line.delivery), attachments: line.attachments?.map(ref => ({ ...ref })), blocks: line.blocks?.map((block) => ({ ...block })), toolCalls: line.toolCalls?.map((call) => ({ ...call })) };
-}
-
-function relayIds(details: unknown): string[] {
-	if (!details || typeof details !== "object" || !("relayIds" in details) || !Array.isArray(details.relayIds)) return [];
-	return details.relayIds.filter((id): id is string => typeof id === "string");
 }
