@@ -14,15 +14,24 @@ export function githubReleasesSource(id: string, repos: string[]): SourcePlugin 
 		async collect(window: CoverageWindow, ctx: CollectCtx): Promise<RawItem[]> {
 			const token = ctx.credential?.("github_token");
 			const items: RawItem[] = [];
+			// 单个仓库失败（改名/转私有/限流）不拖垮整源；全部失败才抛，
+			// 让管线记账且不推进水位，下一轮重试。
+			const errors: string[] = [];
 			for (const repo of repos) {
-				const res = await ctx.fetchFn(`https://api.github.com/repos/${repo}/releases?per_page=20`, {
-					headers: {
-						accept: "application/vnd.github+json",
-						...(token ? { authorization: `Bearer ${token}` } : {}),
-					},
-				});
-				if (!res.ok) throw new Error(`github ${repo}: HTTP ${res.status}`);
-				const releases = (await res.json()) as GhRelease[];
+				let releases: GhRelease[];
+				try {
+					const res = await ctx.fetchFn(`https://api.github.com/repos/${repo}/releases?per_page=20`, {
+						headers: {
+							accept: "application/vnd.github+json",
+							...(token ? { authorization: `Bearer ${token}` } : {}),
+						},
+					});
+					if (!res.ok) throw new Error(`github ${repo}: HTTP ${res.status}`);
+					releases = (await res.json()) as GhRelease[];
+				} catch (error) {
+					errors.push(error instanceof Error ? error.message : String(error));
+					continue;
+				}
 				for (const r of releases) {
 					if (r.draft || !r.published_at) continue;
 					items.push({
@@ -35,6 +44,9 @@ export function githubReleasesSource(id: string, repos: string[]): SourcePlugin 
 						fetchedAt: ctx.now().toISOString(),
 					});
 				}
+			}
+			if (repos.length > 0 && errors.length === repos.length) {
+				throw new Error(errors.join("; "));
 			}
 			return items;
 		},

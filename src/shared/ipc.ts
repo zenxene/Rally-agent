@@ -168,6 +168,8 @@ export const IpcChannel = {
 	chatInbox: "chat:inbox",
 	chatReset: "chat:reset",
 	chatNewConversation: "chat:newConversation",
+	chatListConversations: "chat:listConversations",
+	chatSwitchConversation: "chat:switchConversation",
 	tasksState: "tasks:state",
 	tasksDetail: "tasks:detail",
 	tasksApprove: "tasks:approve",
@@ -299,6 +301,18 @@ export type ChatEvent =
 	| { type: "busy"; busy: boolean }
 	| { type: "header"; header: ChatHeaderState };
 
+/** One main conversation, past or current, as shown in the switcher list. */
+export interface ConversationSummary {
+	/** Conversation uuid, or "legacy" for the pre-uuid conversation in sessions/main itself. */
+	id: string;
+	/** First user message, clipped; "空会话" when nothing was said yet. */
+	title: string;
+	startedAt: number;
+	updatedAt: number;
+	messageCount: number;
+	isCurrent: boolean;
+}
+
 /** Main-conversation API. Only the main agent talks to the user (docs 01 section 4.6). */
 export interface ChatApi {
 	getState(): Promise<ChatState>;
@@ -308,6 +322,10 @@ export interface ChatApi {
 	/** Compact context without clearing the conversation. */
 	reset(): Promise<boolean>;
 	newConversation(): Promise<void>;
+	/** All main conversations, most recently active first (capped). */
+	listConversations(): Promise<ConversationSummary[]>;
+	/** Make a past conversation the live one again; returns its snapshot. */
+	switchConversation(id: string): Promise<ChatState>;
 	onEvent(listener: (event: ChatEvent) => void): () => void;
 }
 

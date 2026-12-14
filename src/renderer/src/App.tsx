@@ -238,6 +238,12 @@ export default function App() {
     setPhase("confirm");
   };
   const newChat = () => openSessionDialog("new");
+  const switchChat = async (id: string) => {
+    await chat.switchConversation(id);
+    hideHistory(null);
+    setNotificationFocus(undefined);
+    setView("main");
+  };
   const compactChat = () => openSessionDialog("compact");
   const confirmSessionAction = async () => {
     if (phase !== "confirm") return;
@@ -451,6 +457,8 @@ export default function App() {
                   onStop={stop}
                   onNewChat={newChat}
                   onCompactChat={compactChat}
+                  onListConversations={chat.listConversations}
+                  onSwitchConversation={switchChat}
                   rightOpen={rightOpen}
                   onToggleRight={() => setRightOpen((v) => !v)}
                   inject={inject}

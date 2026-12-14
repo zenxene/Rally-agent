@@ -140,6 +140,11 @@ export function businessHandlers(
 		[IpcChannel.chatInbox]: (input: unknown) => chat.updateInbox(input),
 		[IpcChannel.chatReset]: () => chat.reset(),
 		[IpcChannel.chatNewConversation]: () => chat.newConversation(),
+		[IpcChannel.chatListConversations]: () => chat.listConversations(),
+		[IpcChannel.chatSwitchConversation]: (id: unknown) => {
+			if (typeof id !== "string" || !id) throw new Error("会话编号无效");
+			return chat.switchConversation(id);
+		},
 		[IpcChannel.workspaceState]: () => supervisor.workspace.state(),
 		[IpcChannel.workspaceUpdate]: (patch: WorkspacePatch) => {
 			if (

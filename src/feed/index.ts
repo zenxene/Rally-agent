@@ -5,3 +5,4 @@ export * from "./dedup.ts";
 export * from "./pipeline.ts";
 export { rssSource, parseFeedXml } from "./sources/rss.ts";
 export { githubReleasesSource } from "./sources/github.ts";
+export { topicSource, extractBriefKeywords, type TopicSourceOptions } from "./sources/topic.ts";

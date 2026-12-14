@@ -1,7 +1,7 @@
 // Renderer-side mirror of the main conversation. Main owns the truth; this only applies pushed updates.
 
 import { useCallback, useEffect, useState } from "react";
-import type { ChatLine, ChatState } from "../../shared/ipc";
+import type { ChatLine, ChatState, ConversationSummary } from "../../shared/ipc";
 import { IpcChannel } from "../../shared/ipc";
 import { applyChat } from "../../shared/cloud-state";
 import { cloudRead } from "./cloud-cache";
@@ -31,6 +31,8 @@ export interface ChatController {
 	abort(): void;
 	reset(): Promise<boolean>;
 	newConversation(): Promise<void>;
+	listConversations(): Promise<ConversationSummary[]>;
+	switchConversation(id: string): Promise<ChatState>;
 }
 
 export function useChat(): ChatController {
@@ -63,5 +65,8 @@ export function useChat(): ChatController {
 		return window.rally.chat.reset();
 	}, []);
 
-	return { ...state, send, abort, reset, newConversation: window.rally.chat.newConversation };
+	const listConversations = useCallback(() => window.rally.chat.listConversations(), []);
+	const switchConversation = useCallback((id: string) => window.rally.chat.switchConversation(id), []);
+
+	return { ...state, send, abort, reset, newConversation: window.rally.chat.newConversation, listConversations, switchConversation };
 }

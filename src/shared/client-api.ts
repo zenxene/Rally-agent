@@ -191,6 +191,8 @@ export function createApi(ipcRenderer: ClientTransport): RallyApi {
 			inbox: input => ipcRenderer.invoke(IpcChannel.chatInbox, input),
 			reset: () => ipcRenderer.invoke(IpcChannel.chatReset),
 			newConversation: () => ipcRenderer.invoke(IpcChannel.chatNewConversation),
+			listConversations: () => ipcRenderer.invoke(IpcChannel.chatListConversations),
+			switchConversation: (id) => ipcRenderer.invoke(IpcChannel.chatSwitchConversation, id),
 			onEvent: (listener) => {
 				const handler = (_event: unknown, event: ChatEvent) => listener(event);
 				ipcRenderer.on(IpcEvent.chat, handler);

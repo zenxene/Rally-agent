@@ -5,33 +5,61 @@ import SwiftUI
 /// Unit tests for the pure logic the chat, terminal, browser and theme
 /// surfaces depend on. Each group anchors a shipped behaviour:
 /// - blank-bubble filtering (ChatLine.hasDisplayableContent)
-/// - terminal escape stripping (TerminalViewModel.stripANSI)
+/// - mascot pose mapping (MascotPose.resolve, mirrors mascot/state.ts)
+/// - terminal replay-buffer trimming (TerminalViewModel.trimmedBuffer)
 /// - markdown block splitting (MarkdownText.parseBlocks)
 /// - address-bar normalisation (BrowserModel.normalise)
 /// - RPC payload round-trips (JSONValue + typed ChatLine decoding)
 /// - custom seed theme resolution (CustomSeed)
 final class RallyMacTests: XCTestCase {
 
-    // MARK: - TerminalViewModel.stripANSI
+    // MARK: - MascotPose.resolve (mirrors src/renderer/src/mascot/state.ts)
+
+    func testMascotPoseMapsEveryChatActivity() {
+        // ACTIVITY_POSES in state.ts, one assertion per activity id.
+        XCTAssertEqual(MascotPose.resolve(activity: "thinking"), .thinking)
+        XCTAssertEqual(MascotPose.resolve(activity: "replying"), .replying)
+        XCTAssertEqual(MascotPose.resolve(activity: "querying"), .searching)
+        XCTAssertEqual(MascotPose.resolve(activity: "planning"), .orchestrating)
+        XCTAssertEqual(MascotPose.resolve(activity: "orchestrating"), .orchestrating)
+        XCTAssertEqual(MascotPose.resolve(activity: "compacting"), .thinking)
+        XCTAssertEqual(MascotPose.resolve(activity: "tooling"), .coding)
+    }
+
+    func testMascotPosePassesThroughPoseIdsAndDefaultsToIdle() {
+        for pose in MascotPose.allCases {
+            XCTAssertEqual(MascotPose.resolve(activity: pose.rawValue), pose)
+        }
+        XCTAssertEqual(MascotPose.resolve(activity: nil), .idle)
+        XCTAssertEqual(MascotPose.resolve(activity: "aborted"), .idle)
+        XCTAssertEqual(MascotPose.resolve(activity: "nonsense"), .idle)
+    }
+
+    func testMascotPosesHaveDistinctRestTransforms() {
+        // Static (Reduce Motion / avatar) rendering must still tell the
+        // poses apart; idle is the only identity transform.
+        let rests = MascotPose.allCases.map(\.rest)
+        XCTAssertEqual(Set(rests.map { "\($0.scaleX)/\($0.scaleY)/\($0.rotationDegrees)/\($0.offsetX)/\($0.offsetY)" }).count,
+                       MascotPose.allCases.count)
+    }
+
+    // MARK: - TerminalViewModel.trimmedBuffer
 
     @MainActor
-    func testStripANSIRemovesCSIAndOSCSegments() {
-        XCTAssertEqual(
-            TerminalViewModel.stripANSI("\u{1B}[31mred\u{1B}[0m plain"),
-            "red plain")
-        XCTAssertEqual(
-            TerminalViewModel.stripANSI("\u{1B}]0;window title\u{07}body"),
-            "body")
-        // A lone ESC at the end of the chunk is dropped, not kept as garbage.
-        XCTAssertEqual(TerminalViewModel.stripANSI("ok\u{1B}"), "ok")
+    func testTrimmedBufferKeepsShortStreamsUntouched() {
+        let text = "\u{1B}[31mred\u{1B}[0m plain\n"
+        XCTAssertEqual(TerminalViewModel.trimmedBuffer(text), text)
     }
 
     @MainActor
-    func testStripANSINormalizesLineEndingsBackspaceAndBell() {
-        XCTAssertEqual(TerminalViewModel.stripANSI("a\r\nb\rc"), "a\nb\nc")
-        XCTAssertEqual(TerminalViewModel.stripANSI("ab\u{08}c"), "ac")
-        XCTAssertEqual(TerminalViewModel.stripANSI("ding\u{07}"), "ding")
-        XCTAssertEqual(TerminalViewModel.stripANSI("plain text"), "plain text")
+    func testTrimmedBufferCutsAtLineBoundary() {
+        let line = String(repeating: "x", count: 99) + "\n"
+        let text = String(repeating: line, count: 6000)  // 600k chars
+        let trimmed = TerminalViewModel.trimmedBuffer(text)
+        XCTAssertLessThanOrEqual(trimmed.count,
+                                 TerminalViewModel.retainedRawOutputChars)
+        XCTAssertTrue(trimmed.hasPrefix("x"))
+        XCTAssertTrue(trimmed.hasSuffix("\n"))
     }
 
     // MARK: - MarkdownStreamStore block splitting

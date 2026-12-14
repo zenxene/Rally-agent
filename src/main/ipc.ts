@@ -30,7 +30,7 @@ export function registerIpc(paths: RallyPaths, supervisor: Supervisor, notificat
 		if (!taskId) return supervisor.workspace.base();
 		const task = supervisor.store.get(taskId); if (!task) throw new Error("TERMINAL_TASK_NOT_FOUND"); return task.cwd;
 	});
-	const feed = new FeedHost(paths.stateDir);
+	const feed = new FeedHost(paths.stateDir, undefined, { agentDir: paths.agentDir, models: supervisor.models, coachSettings: () => supervisor.coachSettings.state(), canRun: () => supervisor.inactivity.canRun() });
 	feed.start();
 	const channels: string[] = [];
 	const browserOwners = new Set<number>();
@@ -116,7 +116,7 @@ export function registerIpc(paths: RallyPaths, supervisor: Supervisor, notificat
 		handle(IpcChannel.feedReact, (event, unitId: unknown, kind: unknown) => { browser.owner(event); return feed.react(unitId, kind); });
 		handle(IpcChannel.feedDelete, (event, unitId: unknown) => { browser.owner(event); return feed.delete(unitId); });
 		handle(IpcChannel.feedBrief, (event, text: unknown) => { browser.owner(event); return feed.updateBrief(text); });
-		const needsOwner = new Set<string>([IpcChannel.credentialsState, IpcChannel.credentialsSubmit, IpcChannel.credentialsCancel, IpcChannel.credentialsUpdate, IpcChannel.credentialsRemove, IpcChannel.credentialsReplace, IpcChannel.credentialsClearLogin, IpcChannel.qqMailState, IpcChannel.qqMailSave, IpcChannel.qqMailVerify, IpcChannel.qqMailDisconnect, IpcChannel.qqBotState, IpcChannel.qqBotSave, IpcChannel.qqBotRetry, IpcChannel.qqBotPair, IpcChannel.qqBotDisconnect, IpcChannel.feishuState, IpcChannel.feishuSave, IpcChannel.feishuRetry, IpcChannel.feishuPair, IpcChannel.feishuTools, IpcChannel.feishuDisconnect, IpcChannel.identityState, IpcChannel.identityInitialize, IpcChannel.identityUpdate, IpcChannel.identityResetAvatar, IpcChannel.roleWorkersState, IpcChannel.roleWorkersSave, IpcChannel.roleWorkersDelete, IpcChannel.roleWorkersAgentModels, IpcChannel.schedulesState, IpcChannel.schedulesUpdate, IpcChannel.mcpSaveServer, IpcChannel.mcpExposure, IpcChannel.gateDecide, IpcChannel.chatNewConversation, IpcChannel.tasksArchive, IpcChannel.tasksDelete]);
+		const needsOwner = new Set<string>([IpcChannel.credentialsState, IpcChannel.credentialsSubmit, IpcChannel.credentialsCancel, IpcChannel.credentialsUpdate, IpcChannel.credentialsRemove, IpcChannel.credentialsReplace, IpcChannel.credentialsClearLogin, IpcChannel.qqMailState, IpcChannel.qqMailSave, IpcChannel.qqMailVerify, IpcChannel.qqMailDisconnect, IpcChannel.qqBotState, IpcChannel.qqBotSave, IpcChannel.qqBotRetry, IpcChannel.qqBotPair, IpcChannel.qqBotDisconnect, IpcChannel.feishuState, IpcChannel.feishuSave, IpcChannel.feishuRetry, IpcChannel.feishuPair, IpcChannel.feishuTools, IpcChannel.feishuDisconnect, IpcChannel.identityState, IpcChannel.identityInitialize, IpcChannel.identityUpdate, IpcChannel.identityResetAvatar, IpcChannel.roleWorkersState, IpcChannel.roleWorkersSave, IpcChannel.roleWorkersDelete, IpcChannel.roleWorkersAgentModels, IpcChannel.schedulesState, IpcChannel.schedulesUpdate, IpcChannel.mcpSaveServer, IpcChannel.mcpExposure, IpcChannel.gateDecide, IpcChannel.chatNewConversation, IpcChannel.chatSwitchConversation, IpcChannel.tasksArchive, IpcChannel.tasksDelete]);
 		needsOwner.add(IpcChannel.connectorToolsState);
 		for (const channel of [IpcChannel.sshState, IpcChannel.sshSave, IpcChannel.sshVerify, IpcChannel.sshUpdate, IpcChannel.sshRemove]) needsOwner.add(channel);
 		needsOwner.add(IpcChannel.connectorToolsTier);

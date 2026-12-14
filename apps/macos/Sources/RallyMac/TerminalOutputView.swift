@@ -1,75 +1,130 @@
-import SwiftUI
 import AppKit
+import SwiftTerm
+import SwiftUI
 
-/// AppKit-backed terminal output. The old SwiftUI `Text(model.output)`
-/// re-laid out up to 200k characters on every chunk; NSTextView keeps the
-/// text in a native text storage and we append only the new suffix.
+/// SwiftTerm-backed terminal surface (VT/xterm emulation, scrollback,
+/// selection, IME). Replaces the old ANSI-stripped NSTextView: the model
+/// now keeps the raw PTY stream and this view feeds only the new suffix
+/// into the emulator, so full-screen programs (vim, top, pagers) render
+/// correctly and a recreated view can replay the buffered stream.
+///
+/// Keyboard/paste input leaves through `onSend` as raw bytes for the
+/// sidecar `terminal:write` channel; grid changes leave through
+/// `onResize` for `terminal:resize`. The channel contract is unchanged.
 struct TerminalOutputView: NSViewRepresentable {
-    let text: String
+    /// Raw PTY output (escape sequences intact), tail-trimmed by the model.
+    let rawOutput: String
     let theme: RallyTheme
+    let onSend: (ArraySlice<UInt8>) -> Void
+    let onResize: (Int, Int) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onSend: onSend, onResize: onResize)
     }
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-
-        let textView = NSTextView()
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.isRichText = false
-        textView.usesFontPanel = false
-        textView.isAutomaticQuoteSubstitutionEnabled = false
-        textView.isAutomaticDashSubstitutionEnabled = false
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainerInset = NSSize(width: 12, height: 12)
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        textView.textColor = NSColor(theme.onSurface)
-        scrollView.documentView = textView
-        return scrollView
+    func makeNSView(context: Context) -> SwiftTerm.TerminalView {
+        let view = SwiftTerm.TerminalView(
+            frame: .zero,
+            font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular))
+        view.terminalDelegate = context.coordinator
+        applyTheme(to: view)
+        return view
     }
 
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let textView = scrollView.documentView as? NSTextView else { return }
-        let color = NSColor(theme.onSurface)
-        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        if textView.textColor != color { textView.textColor = color }
-        if textView.font != font { textView.font = font }
+    func updateNSView(_ view: SwiftTerm.TerminalView, context: Context) {
+        // Closures capture the current sidecar/model; refresh them so a
+        // long-lived NSView never writes to a stale session.
+        context.coordinator.onSend = onSend
+        context.coordinator.onResize = onResize
+        applyTheme(to: view)
 
-        let previous = context.coordinator.lastText
-        if text.hasPrefix(previous) {
-            let suffix = String(text.dropFirst(previous.count))
+        let previous = context.coordinator.lastFed
+        if rawOutput.hasPrefix(previous) {
+            let suffix = String(rawOutput.dropFirst(previous.count))
             if !suffix.isEmpty {
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: font,
-                    .foregroundColor: color,
-                ]
-                textView.textStorage?.append(
-                    NSAttributedString(string: suffix, attributes: attributes))
+                view.feed(text: suffix)
             }
-        } else if textView.string != text {
-            // The 200k tail trim (or a session switch) breaks the prefix;
-            // replace once rather than trying to diff.
-            textView.string = text
-            textView.textColor = color
-            textView.font = font
+        } else {
+            // The model's tail trim (or a session switch) broke the
+            // prefix: full reset (RIS) and replay the retained stream
+            // rather than trying to diff escape sequences.
+            view.feed(text: "\u{1B}c" + rawOutput)
         }
-        context.coordinator.lastText = text
-        textView.scrollToEndOfDocument(nil)
+        context.coordinator.lastFed = rawOutput
+
+        // Take keyboard focus once, when the view first lands in a
+        // window; never steal it back on later SwiftUI updates.
+        if !context.coordinator.didFocus, let window = view.window {
+            context.coordinator.didFocus = true
+            window.makeFirstResponder(view)
+        }
     }
 
-    final class Coordinator {
-        var lastText = ""
+    private func applyTheme(to view: SwiftTerm.TerminalView) {
+        let foreground = NSColor(theme.onSurface)
+        let background = NSColor(theme.surfaceContainerLowest)
+        let caret = NSColor(theme.primary)
+        if view.nativeForegroundColor != foreground {
+            view.nativeForegroundColor = foreground
+        }
+        if view.nativeBackgroundColor != background {
+            view.nativeBackgroundColor = background
+        }
+        if view.caretColor != caret {
+            view.caretColor = caret
+        }
+    }
+
+    final class Coordinator: NSObject, TerminalViewDelegate {
+        var onSend: (ArraySlice<UInt8>) -> Void
+        var onResize: (Int, Int) -> Void
+        var lastFed = ""
+        var didFocus = false
+
+        init(onSend: @escaping (ArraySlice<UInt8>) -> Void,
+             onResize: @escaping (Int, Int) -> Void) {
+            self.onSend = onSend
+            self.onResize = onResize
+        }
+
+        // MARK: - TerminalViewDelegate
+
+        func send(source: SwiftTerm.TerminalView, data: ArraySlice<UInt8>) {
+            onSend(data)
+        }
+
+        func sizeChanged(source: SwiftTerm.TerminalView, newCols: Int, newRows: Int) {
+            onResize(newCols, newRows)
+        }
+
+        func setTerminalTitle(source: SwiftTerm.TerminalView, title: String) {
+            // The header shows shell + cwd from sidecar state; OSC titles
+            // are not surfaced.
+        }
+
+        func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {
+            // cwd comes from sidecar session state, not OSC 7.
+        }
+
+        func scrolled(source: SwiftTerm.TerminalView, position: Double) {}
+
+        func rangeChanged(source: SwiftTerm.TerminalView, startY: Int, endY: Int) {}
+
+        func bell(source: SwiftTerm.TerminalView) {
+            // Restrained: no system beep for terminal bells.
+        }
+
+        func clipboardCopy(source: SwiftTerm.TerminalView, content: Data) {
+            // OSC 52 copy: honour it, like other terminal emulators.
+            guard let text = String(data: content, encoding: .utf8) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+
+        func clipboardRead(source: SwiftTerm.TerminalView) -> Data? {
+            // OSC 52 read stays denied: a program in the terminal must
+            // not silently read the user's clipboard.
+            nil
+        }
     }
 }

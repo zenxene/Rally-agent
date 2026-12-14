@@ -1,15 +1,11 @@
 import SwiftUI
 
-/// Simple command terminal over the sidecar terminal channels
-/// (terminal:create/write/resize/ack/close + terminal:event).
-///
-/// This is deliberately NOT a VT/xterm emulator: output is ANSI-stripped
-/// plain text, input is line-based (Enter sends the line plus "\n").
-/// Full-screen programs (vim, top, pagers) will not render usefully;
-/// ordinary shell commands will. Output now lives in an NSTextView and
-/// appends only new chunks, so a 200k-character session does not force a
-/// SwiftUI re-layout on every byte. A real emulator (SwiftTerm) can
-/// replace the renderer later without changing the channel contract.
+/// Command terminal over the sidecar terminal channels
+/// (terminal:create/write/resize/ack/close + terminal:event), rendered
+/// by SwiftTerm (see TerminalOutputView): a real VT/xterm emulator, so
+/// colours, cursor addressing and full-screen programs (vim, top,
+/// pagers) work, and keyboard input — including Ctrl-C, arrows and
+/// paste — goes to the PTY as raw bytes instead of line-based entry.
 ///
 /// Usage from the work surface:
 ///   TerminalView(sidecar: sidecar)                 // workspace cwd
@@ -22,7 +18,6 @@ struct TerminalView: View {
     @Environment(\.rallyTheme) private var theme
     @ObservedObject var sidecar: SidecarManager
     @StateObject private var model: TerminalViewModel
-    @State private var input = ""
 
     init(sidecar: SidecarManager, id: String = "term-\(UUID().uuidString.prefix(8))", taskId: String? = nil) {
         self.sidecar = sidecar
@@ -33,9 +28,15 @@ struct TerminalView: View {
         VStack(spacing: 0) {
             header
             Divider().overlay(theme.outlineVariant.opacity(0.5))
-            output
-            Divider().overlay(theme.outlineVariant.opacity(0.5))
-            inputRow
+            TerminalOutputView(
+                rawOutput: model.rawOutput,
+                theme: theme,
+                onSend: { data in
+                    Task { await model.send(data: data, sidecar: sidecar) }
+                },
+                onResize: { cols, rows in
+                    model.gridChanged(cols: cols, rows: rows, sidecar: sidecar)
+                })
         }
         .background(theme.surfaceContainerLowest)
         .task { await model.start(sidecar: sidecar) }
@@ -82,37 +83,6 @@ struct TerminalView: View {
         .frame(height: 36)
     }
 
-    private var output: some View {
-        GeometryReader { proxy in
-            TerminalOutputView(text: model.output, theme: theme)
-                .onAppear { model.viewSizeChanged(proxy.size, sidecar: sidecar) }
-                .onChange(of: proxy.size) { _, size in
-                    model.viewSizeChanged(size, sidecar: sidecar)
-                }
-        }
-    }
-
-    private var inputRow: some View {
-        HStack(spacing: 8) {
-            Text("›")
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .foregroundStyle(theme.primary)
-            TextField("输入命令，回车发送", text: $input)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5, design: .monospaced))
-                .foregroundStyle(theme.onSurface)
-                .disabled(model.state?.status != "running")
-                .onSubmit {
-                    let line = input
-                    input = ""
-                    Task { await model.send(line: line, sidecar: sidecar) }
-                }
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 38)
-        .background(theme.surfaceContainerLow)
-    }
-
     private var statusColor: Color {
         switch model.state?.status {
         case "running": return theme.ok
@@ -142,7 +112,9 @@ final class TerminalViewModel: ObservableObject {
     private let taskId: String?
 
     @Published private(set) var state: TerminalSessionState?
-    @Published private(set) var output = ""
+    /// Raw PTY stream, escape sequences intact, fed to SwiftTerm.
+    /// Retained so a recreated emulator view can replay it.
+    @Published private(set) var rawOutput = ""
     @Published private(set) var error: String?
     @Published private(set) var closed = false
 
@@ -150,14 +122,18 @@ final class TerminalViewModel: ObservableObject {
     private var started = false
     private var cols = 100
     private var rows = 30
+    /// Grid last sent to the sidecar (create or resize), so a grid
+    /// change that lands before the session is running is not lost.
+    private var sentCols = 0
+    private var sentRows = 0
     /// Bytes received since the last terminal:ack. The PTY host pauses
     /// output at 128 KB unacknowledged, so ack well before that.
     private var unackedBytes = 0
-    /// Tail of a chunk that may be an incomplete escape sequence split
-    /// across chunks; prepended to the next chunk before stripping.
-    private var pendingEscape = ""
 
-    private static let maxOutputChars = 200_000
+    /// Replay-buffer cap. SwiftTerm keeps its own scrollback; this only
+    /// bounds what a recreated view replays.
+    static let maxRawOutputChars = 512_000
+    static let retainedRawOutputChars = 384_000
 
     init(id: String, taskId: String?) {
         self.id = id
@@ -179,17 +155,24 @@ final class TerminalViewModel: ObservableObject {
                 .object(["cols": .number(Double(cols)), "rows": .number(Double(rows))]),
             ]
             if let taskId { args.append(.string(taskId)) }
+            sentCols = cols
+            sentRows = rows
             let value = try await sidecar.rpc("terminal:create", args)
             state = value.decoded(TerminalSessionState.self)
             error = nil
+            syncGrid(sidecar: sidecar)
         } catch {
             self.error = error.localizedDescription
         }
     }
 
-    func send(line: String, sidecar: SidecarManager) async {
+    /// Raw keyboard/paste bytes from SwiftTerm, forwarded verbatim.
+    func send(data: ArraySlice<UInt8>, sidecar: SidecarManager) async {
+        guard state?.status == "running" else { return }
+        let text = String(decoding: data, as: UTF8.self)
+        guard !text.isEmpty else { return }
         do {
-            _ = try await sidecar.rpc("terminal:write", [.string(id), .string(line + "\n")])
+            _ = try await sidecar.rpc("terminal:write", [.string(id), .string(text)])
         } catch {
             self.error = error.localizedDescription
         }
@@ -207,16 +190,25 @@ final class TerminalViewModel: ObservableObject {
         }
     }
 
-    /// Approximate character grid from the view size (12pt monospaced
-    /// advance ≈ 7.23pt, line height ≈ 15pt) and push terminal:resize
-    /// when the grid actually changes.
-    func viewSizeChanged(_ size: CGSize, sidecar: SidecarManager) {
-        let newCols = max(20, min(500, Int((size.width - 24) / 7.23)))
-        let newRows = max(5, min(300, Int((size.height - 24) / 15)))
-        guard newCols != cols || newRows != rows else { return }
-        cols = newCols
-        rows = newRows
-        guard started, state?.status == "running" else { return }
+    /// SwiftTerm reports the real character grid for its frame; push
+    /// terminal:resize only when the grid actually changes.
+    func gridChanged(cols newCols: Int, rows newRows: Int, sidecar: SidecarManager) {
+        // Ignore degenerate grids from the emulator's initial zero
+        // frame instead of resizing the PTY down and back up.
+        guard newCols >= 20, newRows >= 5 else { return }
+        let clampedCols = min(500, newCols)
+        let clampedRows = min(300, newRows)
+        guard clampedCols != cols || clampedRows != rows else { return }
+        cols = clampedCols
+        rows = clampedRows
+        syncGrid(sidecar: sidecar)
+    }
+
+    private func syncGrid(sidecar: SidecarManager) {
+        guard started, state?.status == "running",
+              cols != sentCols || rows != sentRows else { return }
+        sentCols = cols
+        sentRows = rows
         Task {
             _ = try? await sidecar.rpc("terminal:resize", [
                 .string(id),
@@ -234,7 +226,7 @@ final class TerminalViewModel: ObservableObject {
         case "data":
             guard event["id"]?.stringValue == id,
                   let chunk = event["data"]?.stringValue else { return }
-            append(chunk)
+            rawOutput = Self.trimmedBuffer(rawOutput + chunk)
             unackedBytes += chunk.utf8.count
             if unackedBytes >= 16384, case .number(let seq)? = event["seq"] {
                 unackedBytes = 0
@@ -245,97 +237,14 @@ final class TerminalViewModel: ObservableObject {
         }
     }
 
-    private func append(_ chunk: String) {
-        var text = pendingEscape + chunk
-        pendingEscape = ""
-        // Hold back a trailing partial escape sequence (ESC alone, or
-        // ESC [ / ESC ] with no terminator yet) for the next chunk.
-        if let escIndex = text.lastIndex(of: "\u{1B}") {
-            let tail = text[escIndex...]
-            if tail.count <= 32, !Self.isCompleteEscape(String(tail)) {
-                pendingEscape = String(tail)
-                text = String(text[..<escIndex])
-            }
+    /// Cap the replay buffer, cutting at a line boundary so the retained
+    /// tail does not start mid-escape-sequence when replayed.
+    static func trimmedBuffer(_ text: String) -> String {
+        guard text.count > maxRawOutputChars else { return text }
+        let tail = text.suffix(retainedRawOutputChars)
+        if let newline = tail.firstIndex(of: "\n") {
+            return String(tail[tail.index(after: newline)...])
         }
-        output += Self.stripANSI(text)
-        if output.count > Self.maxOutputChars {
-            output.removeFirst(output.count - Self.maxOutputChars)
-        }
-    }
-
-    private static func isCompleteEscape(_ tail: String) -> Bool {
-        // CSI ends with a byte in @...~; OSC ends with BEL or ESC \.
-        if tail.hasPrefix("\u{1B}[") {
-            return tail.dropFirst(2).contains { (Character("@")...Character("~")).contains($0) }
-        }
-        if tail.hasPrefix("\u{1B}]") {
-            return tail.contains("\u{07}") || tail.contains("\u{1B}\\")
-        }
-        return tail.count > 2
-    }
-
-    /// Strip ANSI/VT escape sequences and normalize line endings.
-    /// Handles CSI (colors, cursor moves), OSC (titles, hyperlinks),
-    /// two-byte escapes, CR/LF, and backspace-as-erase-previous-char.
-    /// Cursor-addressed redraws collapse into appended lines — the
-    /// known cost of not being a VT emulator.
-    static func stripANSI(_ text: String) -> String {
-        var result = ""
-        result.reserveCapacity(text.count)
-        var index = text.startIndex
-        while index < text.endIndex {
-            let char = text[index]
-            switch char {
-            case "\u{1B}":
-                let next = text.index(after: index)
-                guard next < text.endIndex else { return result }
-                switch text[next] {
-                case "[":  // CSI: parameter/intermediate bytes, then final @...~
-                    var cursor = text.index(after: next)
-                    while cursor < text.endIndex, !(Character("@")...Character("~")).contains(text[cursor]) {
-                        cursor = text.index(after: cursor)
-                    }
-                    index = cursor < text.endIndex ? text.index(after: cursor) : cursor
-                case "]":  // OSC: until BEL or ESC \
-                    var cursor = text.index(after: next)
-                    while cursor < text.endIndex {
-                        if text[cursor] == "\u{07}" {
-                            cursor = text.index(after: cursor)
-                            break
-                        }
-                        if text[cursor] == "\u{1B}" {
-                            let after = text.index(after: cursor)
-                            if after < text.endIndex, text[after] == "\\" {
-                                cursor = text.index(after: after)
-                                break
-                            }
-                        }
-                        cursor = text.index(after: cursor)
-                    }
-                    index = cursor
-                default:  // two-byte escape (charset selects are three bytes)
-                    var cursor = text.index(after: next)
-                    if "()*+#%".contains(text[next]), cursor < text.endIndex {
-                        cursor = text.index(after: cursor)
-                    }
-                    index = cursor
-                }
-            case "\r\n":  // one Character in Swift; normalize like a lone CR
-                result.append("\n")
-                index = text.index(after: index)
-            case "\r":  // a CR followed by LF never reaches here (one grapheme)
-                result.append("\n")
-                index = text.index(after: index)
-            case "\u{08}":  // backspace
-                if !result.isEmpty, result.last != "\n" { result.removeLast() }
-                index = text.index(after: index)
-            case "\u{07}":  // bell
-                index = text.index(after: index)
-            default:
-                result.append(char)
-                index = text.index(after: index)
-            }
-        }
-        return result
+        return String(tail)
     }
 }
