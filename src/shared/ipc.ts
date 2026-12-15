@@ -17,6 +17,7 @@ import type { SkillsState } from "./skills.ts";
 import type { ProjectTrustState } from "./trust.ts";
 import type { McpConfigurationState, McpExposure, McpRiskTier } from "./mcp.ts";
 import type { CoachSettings } from "./coach.ts";
+import type { FeedReaction, FeedRunReportView, FeedState } from "./feed.ts";
 import type { MemoryFileKey, MemoryState } from "./memory.ts";
 import type { ServicesState } from "./services.ts";
 import type { BrowserState, BrowserLayout, BrowserAction, BrowserEvent } from "./browser.ts";
@@ -145,6 +146,11 @@ export const IpcChannel = {
 	servicesStop: "services:stop",
 	coachState: "coach:state",
 	coachUpdate: "coach:update",
+	feedState: "feed:state",
+	feedRun: "feed:run",
+	feedReact: "feed:react",
+	feedDelete: "feed:delete",
+	feedBrief: "feed:brief",
 	userSeen: "user:seen",
 	memoryState: "memory:state",
 	memoryOpen: "memory:open",
@@ -162,6 +168,8 @@ export const IpcChannel = {
 	chatInbox: "chat:inbox",
 	chatReset: "chat:reset",
 	chatNewConversation: "chat:newConversation",
+	chatListConversations: "chat:listConversations",
+	chatSwitchConversation: "chat:switchConversation",
 	tasksState: "tasks:state",
 	tasksDetail: "tasks:detail",
 	tasksApprove: "tasks:approve",
@@ -293,6 +301,18 @@ export type ChatEvent =
 	| { type: "busy"; busy: boolean }
 	| { type: "header"; header: ChatHeaderState };
 
+/** One main conversation, past or current, as shown in the switcher list. */
+export interface ConversationSummary {
+	/** Conversation uuid, or "legacy" for the pre-uuid conversation in sessions/main itself. */
+	id: string;
+	/** First user message, clipped; "空会话" when nothing was said yet. */
+	title: string;
+	startedAt: number;
+	updatedAt: number;
+	messageCount: number;
+	isCurrent: boolean;
+}
+
 /** Main-conversation API. Only the main agent talks to the user (docs 01 section 4.6). */
 export interface ChatApi {
 	getState(): Promise<ChatState>;
@@ -302,6 +322,10 @@ export interface ChatApi {
 	/** Compact context without clearing the conversation. */
 	reset(): Promise<boolean>;
 	newConversation(): Promise<void>;
+	/** All main conversations, most recently active first (capped). */
+	listConversations(): Promise<ConversationSummary[]>;
+	/** Make a past conversation the live one again; returns its snapshot. */
+	switchConversation(id: string): Promise<ChatState>;
 	onEvent(listener: (event: ChatEvent) => void): () => void;
 }
 
@@ -428,6 +452,16 @@ export interface RallyApi {
 	};
 	services: { getState(): Promise<ServicesState>; stop(id: string): Promise<ServicesState>; onChange(listener: (state: ServicesState) => void): () => void };
 	coach: { getState(): Promise<CoachSettings>; update(patch: Partial<CoachSettings>): Promise<CoachSettings> };
+	feed: {
+		getState(): Promise<FeedState>;
+		/** 手动生成一轮；无数据源时跳过并在报告 errors 里说明。 */
+		run(): Promise<FeedRunReportView>;
+		react(unitId: string, kind: FeedReaction): Promise<FeedState>;
+		/** 墓碑删除：删了不回生。 */
+		delete(unitId: string): Promise<FeedState>;
+		/** 保存新 brief（版本+1），并在有数据源时顺带触发一轮生成。 */
+		updateBrief(text: string): Promise<FeedState>;
+	};
 	userSeen(): Promise<void>;
 	memory: { getState(): Promise<MemoryState>; open(file?: MemoryFileKey): Promise<void> };
 	gates: { decide(id: string, decision: "allow" | "deny"): Promise<TaskBoard> };

@@ -46,8 +46,11 @@ nsis:
   allowToChangeInstallationDirectory: true
   artifactName: ${productName}-${version}-setup.${ext}
 mac:
-  # build/icon.png (generated from docs/icon.png) is converted to .icns.
-  icon: build/icon.png
+  # macOS needs the Apple geometry contract: 824x824 body inside a 1024 canvas
+  # (100px padding on every side). electron-builder only scales the PNG, it does
+  # not add padding, so scripts/generate-icons.mjs draws the padding in.
+  # Windows keeps the full-bleed icon.ico on purpose.
+  icon: build/icon-macos.png
   category: public.app-category.developer-tools
   darkModeSupport: true
   hardenedRuntime: true

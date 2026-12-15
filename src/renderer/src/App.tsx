@@ -7,7 +7,7 @@ import { motion, MotionConfig } from "motion/react";
 import type { NotificationTarget } from "../../shared/notifications";
 import type { IdentityState } from "../../shared/identity";
 import type { ResourceRef } from "../../shared/resources";
-import { Cable, Flower2, Glasses, Globe, IdCard, Info, Moon, Palette, PanelRight, PanelsTopLeft, PencilLine, Plug, ListRestart, Settings as SettingsIcon, SquarePen, SquareTerminal, Sun, Wand2 } from "lucide-react";
+import { Cable, Flower2, Glasses, Globe, IdCard, Info, Moon, Newspaper, Palette, PanelRight, PanelsTopLeft, PencilLine, Plug, ListRestart, Settings as SettingsIcon, SquarePen, SquareTerminal, Sun, Wand2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useChat } from "./chat";
 import { titleFor } from "./components/BrowserView";
@@ -27,7 +27,7 @@ import { IpcChannel } from "../../shared/ipc";
 
 
 
-const KIND_TITLE: Record<Exclude<TabKind, "task" | "resource" | "agent-browser">, string> = { workstation: "Rally 的工位", browser: "新标签页", terminal: "终端", connections: "连接" };
+const KIND_TITLE: Record<Exclude<TabKind, "task" | "resource" | "agent-browser">, string> = { workstation: "Rally 的工位", browser: "新标签页", terminal: "终端", connections: "连接", feed: "Feed" };
 
 export default function App() {
   useEffect(() => {
@@ -131,7 +131,7 @@ export default function App() {
       }
       setView("main");
       setRightOpen(true);
-      if (kind === "workstation" || kind === "connections") {
+      if (kind === "workstation" || kind === "connections" || kind === "feed") {
         const ex = tabs.find((t) => t.kind === kind);
         if (ex) return setActive(ex.id);
       }
@@ -238,6 +238,12 @@ export default function App() {
     setPhase("confirm");
   };
   const newChat = () => openSessionDialog("new");
+  const switchChat = async (id: string) => {
+    await chat.switchConversation(id);
+    hideHistory(null);
+    setNotificationFocus(undefined);
+    setView("main");
+  };
   const compactChat = () => openSessionDialog("compact");
   const confirmSessionAction = async () => {
     if (phase !== "confirm") return;
@@ -315,9 +321,9 @@ export default function App() {
         e.preventDefault();
         if (e.shiftKey) compactChat();
         else newChat();
-      } else if (mod && ["1", "2", "3", "4"].includes(e.key)) {
+      } else if (mod && ["1", "2", "3", "4", "5"].includes(e.key)) {
         e.preventDefault();
-        openTab((["workstation", "browser", "terminal", "connections"] as const)[+e.key - 1]);
+        openTab((["workstation", "browser", "terminal", "connections", "feed"] as const)[+e.key - 1]);
       } else if (e.key === "Escape" && view === "settings" && !palette) {
         setView("main");
       }
@@ -372,6 +378,7 @@ export default function App() {
         [
           { label: "Rally 的工位", shortcut: "Ctrl+1", action: () => openTab("workstation") },
           { label: "连接", shortcut: "Ctrl+4", action: () => openTab("connections") },
+          { label: "Feed", shortcut: "Ctrl+5", action: () => openTab("feed") },
           { label: "浏览器", shortcut: "Ctrl+2", action: () => openTab("browser") },
           { label: "终端", shortcut: "Ctrl+3", action: () => openTab("terminal") },
         ],
@@ -396,6 +403,7 @@ export default function App() {
       { id: "compact", label: "整理上下文", group: "操作", icon: <ListRestart size={14} />, hint: "Ctrl+Shift+N", run: compactChat },
       { id: "toggle", label: "切换右侧栏", group: "操作", icon: <PanelRight size={14} />, hint: "Ctrl+B", run: () => setRightOpen((v) => !v) },
       { id: "connections", label: "打开连接", group: "操作", icon: <Cable size={14} />, hint: "Ctrl+4", run: () => openTab("connections") },
+      { id: "feed", label: "打开 Feed", group: "操作", icon: <Newspaper size={14} />, hint: "Ctrl+5", run: () => openTab("feed") },
       { id: "ws", label: "打开 Rally 的工位", group: "操作", icon: <IdCard size={14} />, hint: "Ctrl+1", run: () => openTab("workstation") },
       { id: "br", label: "打开浏览器", group: "操作", icon: <Globe size={14} />, hint: "Ctrl+2", run: () => openTab("browser") },
       { id: "tm", label: "打开终端", group: "操作", icon: <SquareTerminal size={14} />, hint: "Ctrl+3", run: () => openTab("terminal") },
@@ -449,6 +457,8 @@ export default function App() {
                   onStop={stop}
                   onNewChat={newChat}
                   onCompactChat={compactChat}
+                  onListConversations={chat.listConversations}
+                  onSwitchConversation={switchChat}
                   rightOpen={rightOpen}
                   onToggleRight={() => setRightOpen((v) => !v)}
                   inject={inject}

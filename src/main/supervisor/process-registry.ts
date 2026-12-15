@@ -217,8 +217,12 @@ export class ProcessRegistry {
 function validEntry(entry: unknown): entry is OwnedProcess {
 	if (!entry || typeof entry !== "object") return false;
 	const item = entry as Partial<OwnedProcess>;
+	// processIdentity() writes `darwin:<boot>:<pid>:<started>:<command>` on
+	// macOS (process-identity.ts). Accepting only win/linux made any leftover
+	// job entry crash the next launch with PROCESS_REGISTRY_INVALID, which
+	// surfaced as "not connected" with no models or sessions.
 	return typeof item.id === "string" && /^[a-f0-9-]{36}$/.test(item.id) && Number.isSafeInteger(item.pid) && item.pid! > 0
-		&& typeof item.created === "string" && /^(?:win:\d+|linux:[a-f0-9-]+:\d+)$/.test(item.created)
+		&& typeof item.created === "string" && /^(?:win:\d+|linux:[a-f0-9-]+:\d+|darwin:[^:]+:\d+:[\s\S]+)$/.test(item.created)
 		&& ["git", "github", "job", "service", "mcp", "search", "config", "browser"].includes(item.kind ?? "") && (item.taskId === undefined || typeof item.taskId === "string")
 		&& (item.jobId === undefined || (typeof item.jobId === "string" && /^J-\d+$/.test(item.jobId)))
 		&& (item.serviceId === undefined || (typeof item.serviceId === "string" && /^S-\d+$/.test(item.serviceId)));
