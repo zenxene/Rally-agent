@@ -69,7 +69,7 @@ enum FeedStoreReader {
         if let row = query(db, """
             SELECT version, text FROM feed_brief ORDER BY version DESC LIMIT 1
             """).first {
-            snapshot.briefVersion = row["version"].flatMap(Int.init)
+            snapshot.briefVersion = (row["version"] ?? nil).flatMap { Int($0) }
             snapshot.brief = row["text"] ?? nil
         }
         snapshot.lastRunAt = query(db, """
@@ -86,7 +86,7 @@ enum FeedStoreReader {
             SELECT id, title, kicker, body_md, citations_json, why, created_at
             FROM feed_units WHERE status = 'published'
             ORDER BY created_at DESC LIMIT 50
-            """).compactMap { row in
+            """).compactMap { row -> FeedUnitRow? in
             guard let id = row["id"] ?? nil, let title = row["title"] ?? nil else {
                 return nil
             }
@@ -94,10 +94,10 @@ enum FeedStoreReader {
                 id: id,
                 title: title,
                 kicker: row["kicker"] ?? nil,
-                bodyMd: row["body_md"] ?? nil ?? "",
+                bodyMd: (row["body_md"] ?? nil) ?? "",
                 citations: parseCitations(row["citations_json"] ?? nil),
-                why: row["why"] ?? nil ?? "",
-                createdAt: row["created_at"] ?? nil ?? "",
+                why: (row["why"] ?? nil) ?? "",
+                createdAt: (row["created_at"] ?? nil) ?? "",
                 reactions: reactions[id] ?? [])
         }
         return snapshot
