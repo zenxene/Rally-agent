@@ -26,6 +26,8 @@ function notices(task: TaskView): Notice[] {
 	const question = task.attention;
 	if (!task.ended && question?.escalatedAt !== undefined && !question.answer && !question.closed)
 		add(question.id, "Rally · 需要回答", question.question, `question-${question.id}`);
+	if (!task.ended && task.approval.state === "pending")
+		add("approval", "Rally · 待批准", task.statusText);
 	for (const gate of task.gates ?? [])
 		if (!task.ended && gate.escalatedAt !== undefined && !gate.decision)
 			add(gate.id, "Rally · 需要确认", gate.action, `gate-${gate.id}`);
