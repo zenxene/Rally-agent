@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxToolCall } from "@rally/ai";
@@ -175,6 +175,50 @@ describe("durable inactivity protection", () => {
 		expect(working.runs[0].inactivityPausedAt).toBeUndefined();
 	});
 
+	it("resumes only for verification when the same run has a committed side effect", async () => {
+		const { supervisor, harness, advance, reopen } = await setup();
+		await hello(supervisor, harness);
+		const working = task(supervisor, "write then verify");
+		const original = join(working.outputDir, "first.txt");
+		const changed = join(working.outputDir, "changed-arguments.txt");
+		let waiting = false;
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("write", { path: original, content: "confirmed" }), { stopReason: "toolUse" }),
+			async (_context, options) => {
+				waiting = true;
+				await new Promise<void>(resolve => options?.signal?.addEventListener("abort", () => resolve(), { once: true }));
+				return fauxAssistantMessage("interrupted response");
+			},
+		]);
+		supervisor.approve(working.id);
+		await vi.waitFor(() => expect(waiting).toBe(true));
+		expect(readFileSync(original, "utf8")).toBe("confirmed");
+		advance(INACTIVITY_TIMEOUT);
+		supervisor.inactivity.check();
+		await vi.waitFor(() => expect(!supervisor.workers.has(working.id) && working.runs[0].inactivityPausedAt).toBeTruthy());
+		let workerTurns = 0;
+		const respond: FauxResponseStep = (context, _options, _state, model) => {
+			if (model.id === "main") return fauxAssistantMessage("welcome back");
+			if (workerTurns++ === 0) {
+				expect(getMessageText(context.messages.findLast(message => message.role === "user"))).toContain("limited to verification and reporting");
+				return fauxAssistantMessage(fauxToolCall("write", { path: changed, content: "not allowed" }), { stopReason: "toolUse" });
+			}
+			if (workerTurns === 2) {
+				expect(getMessageText(context.messages.findLast(message => message.role === "toolResult"))).toContain("RECOVERY_VERIFY_ONLY");
+				return fauxAssistantMessage(fauxToolCall("task_report", { state: "ready", summary: "Verified the first write" }), { stopReason: "toolUse" });
+			}
+			return fauxAssistantMessage("done");
+		};
+		harness.setResponses(Array(15).fill(respond));
+		await supervisor.main.send("back");
+		await vi.waitFor(() => expect(working.ended?.outcome).toBe("done"));
+		expect(existsSync(changed)).toBe(false);
+		expect(working.runs).toHaveLength(1);
+		await supervisor.dispose();
+		const restored = await reopen();
+		expect(restored.store.get(working.id)?.runs[0].verifyOnly).toBe(true);
+	});
+
 	it("blocks a tool returned across the deadline before it can dispatch more work", async () => {
 		const { supervisor, harness, paths, advance } = await setup();
 		let calls = 0;
@@ -282,23 +326,17 @@ describe("durable inactivity protection", () => {
 		expect(messagesAfterResume.length).toBeGreaterThan(messagesBeforeResume.length);
 	});
 
-	it.each(["claude-code", "codex"] as const)("closes an active %s session and preserves its tool history on resume", async executor => {
+	it.each(["claude-code", "codex"] as const)("closes an active %s session and retains its tool history without silently replaying it", async executor => {
 		const { supervisor, harness, paths, advance } = await setup();
 		await hello(supervisor, harness);
 		const role = supervisor.roleWorkers.save({ id: "external", name: "External", avatar: null, summary: "fixture", personality: "", workstyle: "", recommendedSkills: [], executor, externalModel: "fixture" }, () => false, () => true)[0];
 		const interrupted = Promise.withResolvers<string>();
 		const closed = vi.fn(async () => { interrupted.resolve("cancelled"); });
-		let generation = 0;
 		const start = vi.spyOn(ExternalWorkerSession, "start").mockImplementation(async options => {
-			const current = ++generation;
-			const prompt: ExternalWorkerSession["prompt"] = async content => {
+			const prompt: ExternalWorkerSession["prompt"] = async () => {
 				options.onTool?.({ id: "call-1", name: "Read", status: "running" });
-				options.onText?.(current === 1 ? "Before pause" : "After resume");
-				if (current === 1) return interrupted.promise;
-				expect(JSON.stringify(content)).toContain("Check current files and external results before retrying");
-				options.onTool?.({ id: "call-1", status: "ok", output: "new result" });
-				options.onText?.("\nRALLY_STATUS: ready\nFinished");
-				return "end_turn";
+				options.onText?.("Before pause");
+				return interrupted.promise;
 			};
 			return Object.assign(Object.create(ExternalWorkerSession.prototype) as ExternalWorkerSession, { prompt, close: closed });
 		});
@@ -311,10 +349,12 @@ describe("durable inactivity protection", () => {
 		await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
 		expect(working.ended).toBeUndefined();
 		await hello(supervisor, harness);
-		await vi.waitFor(() => expect(working.ended?.outcome).toBe("done"));
-		expect(start).toHaveBeenCalledTimes(2);
+		await vi.waitFor(() => expect(working.runs[0].endReason).toBe("interrupted"));
+		expect(working.ended).toBeUndefined();
+		expect(start).toHaveBeenCalledOnce();
 		expect(working.runs).toHaveLength(1);
-		expect(supervisor.store.timeline(working.id).map(call => call.status)).toEqual(["interrupted", "ok"]);
-		expect(supervisor.store.assistantMessages(working.id).map(message => message.text)).toEqual(["Before pause", "After resume\nRALLY_STATUS: ready\nFinished"]);
+		expect(working.runs[0].lastReport?.summary).toContain("核");
+		expect(supervisor.store.timeline(working.id).map(call => call.status)).toEqual(["interrupted"]);
+		expect(supervisor.store.assistantMessages(working.id).map(message => message.text)).toEqual(["Before pause"]);
 	});
 });

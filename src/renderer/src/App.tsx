@@ -445,6 +445,10 @@ export default function App() {
                   notificationFocus={notificationFocus}
                   questions={visibleQuestions}
                   messages={visibleMessages}
+                  onLoadOlder={chat.moreHistory && hiddenIndex < 0 ? chat.loadHistory : undefined}
+                  onClearOlder={chat.clearHistory}
+                  historyGap={hiddenIndex < 0 ? chat.historyGap : undefined}
+                  pinnedIds={chat.pinnedIds}
                   onShowHistory={hiddenIndex >= 0 ? () => hideHistory(null) : undefined}
                   historyBefore={historyBefore}
                   header={chat.header}

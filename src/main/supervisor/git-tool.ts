@@ -9,11 +9,13 @@ import { withinOutput } from "./file-paths.ts";
 import { gitToolResult } from "./git-inspect.ts";
 import { planGit, type GitPlan } from "./git-plan.ts";
 import { runGit, type GitResult, type GitRunner } from "./git-runner.ts";
+import { ToolNotExecuted } from "./worker-operations.ts";
 
 const schema = Type.Object({ args: Type.Array(Type.String(), { minItems: 1 }), cwd: Type.Optional(Type.String({ minLength: 1 })), credentialEnv: Type.Optional(CredentialEnvironmentSchema) });
 interface GitHost { task: Task; run: TaskRun; store: TaskStore; gates: GateService; audit: AuditLog; isActive(): boolean }
+type GitToolDetails = GitResult & { localExitKnown?: true };
 
-export function createGitTool(host: GitHost, runner: GitRunner = runGit): Pick<ToolDefinition<typeof schema, GitResult>, "name" | "label" | "description" | "parameters" | "execute"> {
+export function createGitTool(host: GitHost, runner: GitRunner = runGit): Pick<ToolDefinition<typeof schema, GitToolDetails>, "name" | "label" | "description" | "parameters" | "execute"> {
 	return {
 		name: "git", label: "执行 Git", parameters: schema,
 		description: "Execute a built-in Git subcommand using literal args (no shell or global flags); cwd defaults to this task's directory. Destructive forms wait for an approval gate; ordinary push is announced and audited. Return exitCode/output and a full log path for long output. Use full option names for controlled commands. Git authentication requires a credential helper that reads the injected variable; an arbitrary token variable alone does not authenticate Git." + CREDENTIAL_ENV_DESCRIPTION,
@@ -23,24 +25,29 @@ export function createGitTool(host: GitHost, runner: GitRunner = runGit): Pick<T
 				signal?.throwIfAborted();
 				if (!host.isActive() || host.task.ended || host.run.endedAt) throw new Error("TASK_ENDED: 任务或运行已结束");
 			};
-			active();
 			const options = { signal, outputDir: host.task.outputDir };
-			const plan = await planGit(host.task.cwd, request, options, runner);
-			assertMode(host.task, plan);
-			active();
-			if (plan.tier === "irreversible") {
-				const decision = await host.gates.request(host.task, host.run.id, id, "git", { args: request.args, cwd: plan.cwd, riskTier: plan.tier, fingerprint: plan.fingerprint }, {
-					action: `执行 Git ${JSON.stringify(request.args)}；可能丢弃工作区改动、删除本地历史/引用或改写远端引用。`,
-					scope: plan.scope,
-					alternative: "先用 status/diff/log 检查；保留现状、备份需保留的改动，或缩小参数范围后重新请求。",
-				}, signal, plan.cwd);
-				if (decision.value !== "allow") throw new Error(`GATE_DENIED: ${decision.reason}`);
+			let plan: GitPlan;
+			try {
 				active();
-				const current = await planGit(host.task.cwd, request, options, runner);
-				if (current.fingerprint !== plan.fingerprint) throw new Error("GIT_CONTEXT_CHANGED: 等待批准期间仓库、引用、配置或目标改变，请重新检查后发起请求");
-				assertMode(host.task, current);
+				plan = await planGit(host.task.cwd, request, options, runner);
+				assertMode(host.task, plan);
+				active();
+				if (plan.tier === "irreversible") {
+					const decision = await host.gates.request(host.task, host.run.id, id, "git", { args: request.args, cwd: plan.cwd, riskTier: plan.tier, fingerprint: plan.fingerprint }, {
+						action: `执行 Git ${JSON.stringify(request.args)}；可能丢弃工作区改动、删除本地历史/引用或改写远端引用。`,
+						scope: plan.scope,
+						alternative: "先用 status/diff/log 检查；保留现状、备份需保留的改动，或缩小参数范围后重新请求。",
+					}, signal, plan.cwd);
+					if (decision.value !== "allow") throw new Error(`GATE_DENIED: ${decision.reason}`);
+					active();
+					const current = await planGit(host.task.cwd, request, options, runner);
+					if (current.fingerprint !== plan.fingerprint) throw new Error("GIT_CONTEXT_CHANGED: 等待批准期间仓库、引用、配置或目标改变，请重新检查后发起请求");
+					assertMode(host.task, current);
+				}
+				active();
+			} catch (error) {
+				throw new ToolNotExecuted(error);
 			}
-			active();
 			const audit = { taskId: host.task.id, runId: host.run.id, toolCallId: id, tool: "git", action: `git ${plan.command}`, cwd: plan.cwd, args: request.args, scope: plan.scope, riskTier: plan.tier };
 			if (plan.tier === "external") {
 				host.audit.append("external", { ...audit, result: "attempt" });
@@ -54,7 +61,13 @@ export function createGitTool(host: GitHost, runner: GitRunner = runGit): Pick<T
 			try {
 				const result = await runner(plan.cwd, plan.args, { ...options, readonly: plan.readonly, credentialEnv });
 				if (plan.tier !== "reversible") host.audit.append(plan.tier === "external" ? "external" : "gate", { ...audit, result: "finished", exitCode: result.exitCode });
-				return gitToolResult(result);
+				const response = gitToolResult(result);
+				// A local exit is a command outcome, not proof of an unchanged worktree.
+				// Network commands can fail to report an already submitted change.
+				if (plan.tier !== "external" && !plan.network.length && !["push", "fetch", "pull", "clone", "submodule"].includes(plan.command)) {
+					return { ...response, details: { ...result, localExitKnown: true as const } };
+				}
+				return response;
 			} catch (error) {
 				if (plan.tier !== "reversible") host.audit.append(plan.tier === "external" ? "external" : "gate", { ...audit, result: signal?.aborted ? "cancelled" : "error" });
 				throw error;

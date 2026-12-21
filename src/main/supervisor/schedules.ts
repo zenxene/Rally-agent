@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
 import { statSync } from "node:fs";
 import type { ScheduledTask, ScheduleTiming } from "../../shared/schedules.ts";
-import { taskView, type Quote } from "../../shared/task.ts";
+import { taskSchedule, taskView, type Quote, type Task } from "../../shared/task.ts";
 import type { EventLog } from "./event-log.ts";
 import { isScheduleTimeAllowed, nextOccurrence, normalizeTiming } from "./schedule-timing.ts";
 import { ensureDir, type TaskStore } from "./task-store.ts";
@@ -27,9 +27,16 @@ export class ScheduledTasks {
 	constructor(privateEvents: EventLog, privateStore: TaskStore, approval: () => boolean, tick: () => void, now: () => number = Date.now, canRun?: () => boolean) {
 		this.canRun = canRun;
 		this.events = privateEvents; this.store = privateStore; this.approval = approval; this.tick = tick; this.now = now;
-		for (const event of privateEvents.ofKind("schedule_changed")) {
-			if (event.data.deleted) this.records.delete(String(event.data.id));
-			else { const item = event.data.schedule as ScheduledTask; this.records.set(item.id, { ...structuredClone(item), revision: item.revision ?? 1 }); }
+		const latest = new Map<string,number>();
+		for(const row of privateEvents.scanRows({kinds:["schedule_changed"]})) {
+			const id = row.keys.find(key => key.startsWith("schedule:") && key !== "schedule:deleted")?.slice(9);
+			if(!id) continue;
+			if(row.keys.includes("schedule:deleted")) latest.delete(id); else latest.set(id,row.seq);
+		}
+		for (const [id, seq] of latest) {
+			const item = privateEvents.at(seq)?.data.schedule as ScheduledTask | undefined;
+			if (item?.id !== id) throw Error("SCHEDULE_CHECKPOINT_SOURCE_MISSING");
+			this.records.set(id,{...item,revision:item.revision ?? 1});
 		}
 	}
 	private readonly events: EventLog;
@@ -114,13 +121,28 @@ export class ScheduledTasks {
 	}
 	start(): void { if (this.closed || this.timer) return; this.poll(); this.timer = setInterval(() => this.poll(), 1000); this.timer.unref(); }
 	dispose(): void { this.closed = true; clearInterval(this.timer); }
+	/** A result-unknown occurrence holds its plan even if the user later deletes the task. */
+	holdUnverified(task: Task): boolean {
+		const id = taskSchedule(task)?.id;
+		const plan = id ? this.records.get(id) : undefined;
+		if (!plan?.enabled || plan.lastTaskId !== task.id) return false;
+		if (!this.store.operations.unresolved(task).length && !(task.ended && this.store.operations.list(task.id).some(op => op.signature && op.state === "running"))) return false;
+		this.save({...plan, enabled:false, error:"上一次任务 " + task.id + " 的操作结果未知，计划已暂停。请先人工核对；无法取得回执时，按新的明确授权另建计划。"});
+		return true;
+	}
 	/** Missed repetitions coalesce to one; an unfinished previous task blocks overlap. */
 	poll(): void {
 		if (this.closed || this.canRun?.() === false) return;
 		for (const current of [...this.records.values()]) {
-			if (!current.enabled || current.nextAt > this.now()) continue;
-			if (current.lastTaskId && !this.store.get(current.lastTaskId)?.ended && !this.store.isDeleted(current.lastTaskId)) continue;
+			if (!current.enabled) continue;
 			try {
+				if (current.lastTaskId && !this.store.isDeleted(current.lastTaskId)) {
+					const previous = this.store.get(current.lastTaskId);
+					// Cancelling a task is not proof its last external action never took effect.
+					if (previous && this.holdUnverified(previous)) continue;
+					if (!previous?.ended) continue;
+				}
+				if (current.nextAt > this.now()) continue;
 				const key = `schedule:${current.id}:${current.nextAt}`;
 				let task = this.store.list().find(task => task.dispatchKey === key);
 				if (!task) {

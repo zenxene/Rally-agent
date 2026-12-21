@@ -52,16 +52,20 @@ export function taskSourceLabel(task: Task): string {
 
 export function DeliveryStatus({ id, delivery, act }: { id: string; delivery?: ChatDelivery; act: (operation: Promise<unknown>) => void }) {
   if (!delivery) return null;
-  const replyFailed = delivery.status === "done" && delivery.reply?.status === "failed";
-  const canWithdraw = delivery.status === "queued" || delivery.status === "failed";
-  const canRetry = delivery.status === "failed" || replyFailed;
-  const canCancelReply = delivery.status === "done" && (delivery.reply?.status === "pending" || replyFailed);
-  if (!canWithdraw && !canRetry && !canCancelReply) return null;
-  return <div className="mt-1 flex items-center justify-end gap-0.5">
-    {(canWithdraw || canCancelReply) && <IconButton aria-label={canWithdraw ? "撤回" : "取消回传"} onClick={() => act(window.rally.chat.inbox({ action: "cancel", id }))}><Undo2 size={14} /></IconButton>}
-    {canRetry && <IconButton aria-label={replyFailed ? "重发回复" : "重试"} onClick={() => act(window.rally.chat.inbox({ action: "retry", id }))}><RotateCw size={14} /></IconButton>}
+  const replyFailed = delivery.reply?.status === "failed" && delivery.reply.notSent;
+  const replyUnknown = delivery.reply?.status === "unknown";
+  const interrupted = delivery.status === "interrupted";
+  const canCancelReply = delivery.reply?.status === "pending" || replyFailed;
+  const canWithdraw = !canCancelReply && (delivery.status === "queued" || delivery.status === "failed" || interrupted);
+  const canRetry = replyFailed || (!delivery.reply && delivery.status === "failed" && delivery.notStarted);
+  if (!canWithdraw && !canRetry && !canCancelReply && !replyUnknown && !interrupted) return null;
+  return <div className="mt-1 flex items-center justify-end gap-1">
+    {(replyUnknown || interrupted) && <span className="text-[11px] text-md-on-surface-variant" title={delivery.reply?.error ?? delivery.error}>{replyUnknown ? "回复送达不明，请核对原聊天" : "处理结果不明，请核对进展"}</span>}
+    {(canWithdraw || canCancelReply) && <IconButton aria-label={canCancelReply ? "取消回传" : interrupted ? "跳过此消息，不重跑" : "撤回"} onClick={() => act(window.rally.chat.inbox({ action: "cancel", id }))}><Undo2 size={14} /></IconButton>}
+    {canRetry && <IconButton aria-label={replyFailed ? "重发已有回复" : "重试"} onClick={() => act(window.rally.chat.inbox({ action: "retry", id }))}><RotateCw size={14} /></IconButton>}
   </div>;
 }
+
 
 export function TaskCard({ task }: { task: Task }) {
   const { openTask } = useApp();

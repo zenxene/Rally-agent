@@ -22,7 +22,7 @@ import { useAgentBrowsers } from "../agent-browser";
 import { useTaskDetail } from "../tasks";
 
 export function TaskView({ task: summary, onMention, visible = true }: { task: Task; onMention: (t: Task) => void; visible?: boolean }) {
-  const { task, loading, error, reload } = useTaskDetail(summary, visible);
+  const { task, loading, error, reload, historical, older, latest } = useTaskDetail(summary, visible);
   const { config, openTab } = useApp();
   const [role, setRole] = useState<RoleWorkerProfile>();
   useEffect(() => { let alive = true; if (!task.roleId) { setRole(undefined); return; } void window.rally.roleWorkers.getState().then(roles => { if (alive) setRole(roles.find(item => item.id === task.roleId)); }); return () => { alive = false; }; }, [task.roleId]);
@@ -56,6 +56,10 @@ export function TaskView({ task: summary, onMention, visible = true }: { task: T
 
           {/* transcript */}
           <div className="mt-7 flex flex-col gap-4">
+            {(task.olderMessagesBefore || historical) && <div className="flex justify-center gap-2">
+              {task.olderMessagesBefore && <MdButton size="xs" variant="surface" onClick={older}>更早的任务消息</MdButton>}
+              {historical && <MdButton size="xs" variant="surface" onClick={latest}>回到最新</MdButton>}
+            </div>}
             {loading && !error && <div role="status" className="text-sm text-muted">正在加载任务详情…</div>}
             {error && <div role="alert" className="text-sm text-muted">{error}<MdButton size="xs" variant="surface" onClick={reload}>重试</MdButton></div>}
             {browsers.map(browser => <AgentBrowserCard key={browser.id} browser={browser} />)}

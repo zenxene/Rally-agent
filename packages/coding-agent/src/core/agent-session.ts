@@ -32,7 +32,17 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@rally/agent-core";
-import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@rally/ai";
+import {
+	canWaitForProviderRetry,
+	classifyProviderFailure,
+	contentText,
+	getCurrentSystemMessage,
+	getCurrentTools,
+	getToolStateChanges,
+	retryAssistantCall,
+	retryDelayMs,
+	toToolDeclaration,
+} from "@rally/ai";
 import type {
 	AssistantMessage,
 	AuthResult,
@@ -66,6 +76,16 @@ import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
+import {
+	buildContinuityRequest,
+	type ContinuityCompactionHost,
+	type ContinuityPlan,
+	continuityProjection,
+	getContinuityBudgets,
+	prepareContinuity,
+	readContinuityDraft,
+	renderContinuityDraft,
+} from "./compaction/continuity.ts";
 import {
 	type CompactionPreparation,
 	type CompactionResult,
@@ -121,6 +141,15 @@ import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+import {
+	capProviderOutput,
+	estimateProviderInput,
+	estimateRequestInput,
+	providerOutputLimit,
+	REQUEST_BUDGET_ERROR,
+	requestBudgetError,
+	requestOutputReserve,
+} from "./request-budget.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
@@ -500,6 +529,7 @@ export class AgentSession {
 
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	private _continuityHost?: ContinuityCompactionHost;
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
@@ -848,28 +878,68 @@ export class AgentSession {
 	private _installAgentRequestProjection(): void {
 		const previousPrepareModelMessages = this.agent.prepareModelMessages;
 		this.agent.prepareModelMessages = async (messages, model, signal) => {
-			let prepared = await previousPrepareModelMessages?.(messages, model, signal) ?? messages;
+			let prepared = (await previousPrepareModelMessages?.(messages, model, signal)) ?? messages;
 			if (model.contextWindow <= 0) return prepared;
 			const settings = this.settingsManager.getCompactionSettings(model);
-			const reserve = Math.min(settings.reserveTokens, model.maxTokens || settings.reserveTokens, Math.floor(model.contextWindow / 2));
-			const budget = model.contextWindow - reserve;
-			const estimate = () => {
-				const system = getCurrentSystemMessage(prepared);
-				return (system ? estimateTokens(system) : 0) + prepared.reduce((sum, message) => sum + (message.role === "system" ? 0 : estimateTokens(message)), 0);
-			};
-			if (estimate() <= budget) return prepared;
+			const reserve = requestOutputReserve(model, settings.reserveTokens);
+			let input = estimateRequestInput(prepared, model);
+			if (input + reserve <= model.contextWindow) return prepared;
 			if (settings.enabled) {
 				await this._runAutoCompaction("threshold", false);
 				signal?.throwIfAborted();
 				const projection = this.sessionManager.buildSessionProjection();
-				const transformed = await this.agent.transformContext?.(projection.messages, signal) ?? projection.messages;
+				const transformed =
+					(await this.agent.transformContext?.(projection.messages, signal)) ?? projection.messages;
 				prepared = await this.agent.convertToLlm(transformed);
-				prepared = await previousPrepareModelMessages?.(prepared, model, signal) ?? prepared;
+				prepared = (await previousPrepareModelMessages?.(prepared, model, signal)) ?? prepared;
+				input = estimateRequestInput(prepared, model);
 			}
-			if (estimate() > budget) {
-				throw new Error(`CONTEXT_BUDGET_EXCEEDED: 实际请求（含动态快照）估算 ${estimate()} tokens，输入预算 ${budget}。已停止发送；请缩小工具结果或动态快照，或切换更大上下文模型。历史记录未删除。`);
-			}
+			if (input + reserve > model.contextWindow) throw requestBudgetError(input, reserve, model.contextWindow);
 			return prepared;
+		};
+		const previousPrepareModelOptions = this.agent.prepareModelOptions;
+		this.agent.prepareModelOptions = (model, context, options) => {
+			const prepared = { ...options, ...previousPrepareModelOptions?.(model, context, options) };
+			// A Pi-managed turn already owns its retry budget, including recovery from a broken
+			// response stream. Do not let every Pi attempt start another provider retry loop.
+			const maxRetries = this.settingsManager.getRetryEnabled() ? 0 : prepared.maxRetries;
+			if (model.contextWindow <= 0)
+				return { maxRetries, maxTokens: prepared.maxTokens, onPayload: prepared.onPayload };
+			const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
+			const projectedInput = estimateRequestInput(context.messages, model);
+			const room = model.contextWindow - projectedInput;
+			const desiredOutput = prepared.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : reserve);
+			return {
+				maxRetries,
+				// Let the adapter keep its existing clamping and reasoning defaults. Only cap when the
+				// final projection leaves less room than the configured output ceiling.
+				maxTokens: room < desiredOutput ? room : prepared.maxTokens,
+				onPayload: async (payload, payloadModel) => {
+					const adapterOutput = providerOutputLimit(payload);
+					const replacement = await prepared.onPayload?.(payload, payloadModel);
+					const finalPayload = replacement === undefined ? payload : replacement;
+					const input = Math.max(projectedInput, estimateProviderInput(finalPayload));
+					const finalOutput = providerOutputLimit(finalPayload);
+					const output = Math.max(reserve, finalOutput ?? (adapterOutput === undefined ? 0 : desiredOutput));
+					if (input + output <= model.contextWindow) return replacement;
+					// Transport framing can make the projection slightly larger. Keep the input intact
+					// and fit the adapter's original output limit, not an override made by an extension.
+					const available = model.contextWindow - input;
+					if (available >= reserve && finalOutput !== undefined && finalOutput === adapterOutput) {
+						const adjusted = capProviderOutput(finalPayload, available);
+						if (adjusted) {
+							const adjustedInput = Math.max(projectedInput, estimateProviderInput(adjusted));
+							const adjustedOutput = providerOutputLimit(adjusted);
+							if (
+								adjustedOutput !== undefined &&
+								adjustedInput + Math.max(reserve, adjustedOutput) <= model.contextWindow
+							)
+								return adjusted;
+						}
+					}
+					throw requestBudgetError(input, output, model.contextWindow);
+				},
+			};
 		};
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
@@ -1269,7 +1339,7 @@ export class AgentSession {
 				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
 					this._emit({
 						type: "auto_retry_end",
-						success: true,
+						success: assistantMsg.stopReason !== "aborted",
 						attempt: this._retryAttempt,
 					});
 					this._retryAttempt = 0;
@@ -2905,6 +2975,119 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	/** Rally can opt its Router into source-backed compaction, without changing generic Pi callers. */
+	setContinuityCompaction(host: ContinuityCompactionHost): void {
+		this._continuityHost = host;
+	}
+
+	private async _buildContinuityCandidate(
+		host: ContinuityCompactionHost,
+		plan: ContinuityPlan,
+		model: Model<any>,
+		customInstructions: string | undefined,
+		signal: AbortSignal,
+		reason: "manual" | "threshold" | "overflow",
+	) {
+		const manager = this.sessionManager;
+		const leaf = manager.getLeafId();
+		const queued = [...this.getPendingCustomMessages(), ...this.agent.peekQueuedMessages()];
+		const snapshot = structuredClone(host.readSnapshot());
+		const assertCurrent = () => {
+			signal.throwIfAborted();
+			const nowQueued = [...this.getPendingCustomMessages(), ...this.agent.peekQueuedMessages()];
+			if (
+				manager !== this.sessionManager ||
+				manager.getLeafId() !== leaf ||
+				this.model !== model ||
+				nowQueued.length !== queued.length ||
+				nowQueued.some((value, i) => value !== queued[i]) ||
+				(host.currentRevision?.() ?? host.readSnapshot().revision) !== snapshot.revision
+			)
+				throw new Error("CONTINUITY_STALE: new input or runtime revision; keeping old projection");
+		};
+		const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
+		const budgets = getContinuityBudgets(plan, host, model, reserve, snapshot.requiredSources);
+		const input = { snapshot, summaryBudget: budgets.summary, indexBudget: budgets.index };
+		const request = await this._getSummarizationRequestAuth(model, signal);
+		const { context, maxTokens, allowedRefs } = buildContinuityRequest(
+			plan,
+			input,
+			request.model,
+			customInstructions,
+		);
+		assertCurrent();
+		const policy = this._retryPolicy();
+		const response = await retryAssistantCall(
+			async () =>
+				(
+					await this.agent.streamFunction(request.model, context, {
+						signal,
+						apiKey: request.apiKey,
+						headers: request.headers,
+						env: request.env,
+						cacheRetention: "none",
+						maxTokens,
+						...(policy.enabled && { maxRetries: 0 }),
+						onPayload: (payload, routedModel) => {
+							const size = Math.max(
+								estimateRequestInput(context.messages, routedModel),
+								estimateProviderInput(payload),
+							);
+							if (
+								routedModel.contextWindow > 0 &&
+								size + (providerOutputLimit(payload) ?? maxTokens) > routedModel.contextWindow
+							) {
+								throw new Error("SUMMARY_BUDGET_EXCEEDED: candidate provider request over budget");
+							}
+						},
+					})
+				).result(),
+			policy,
+			signal,
+			this._summarizationRetryCallbacks({ source: "compaction", reason }),
+		);
+		if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall"))
+			throw new Error("CONTINUITY_INVALID: incomplete candidate response");
+		const rendered = renderContinuityDraft(
+			readContinuityDraft(contentText(response.content)),
+			input,
+			allowedRefs,
+			model,
+		);
+		const projected = continuityProjection(plan, rendered.summary);
+		const transformed = (await host.previewContext?.(projected, signal)) ?? projected;
+		await this.validateContinuityProjection(transformed, model);
+		return {
+			assertCurrent,
+			summary: rendered.summary,
+			usage: response.usage,
+			details: {
+				continuity: {
+					total: plan.previousTotal + 1,
+					through: snapshot.through,
+					refs: rendered.refs,
+					appendixOffset: rendered.appendixOffset,
+				},
+			},
+		};
+	}
+
+	/** Read-only admission for a host-prepared projection (including its dynamic context and tools). */
+	async validateContinuityProjection(messages: AgentMessage[], model: Model<any>): Promise<void> {
+		const reserve = requestOutputReserve(model, this.settingsManager.getCompactionReserveTokens(model));
+		const normalized = await this.agent.convertToLlm(messages);
+		const changedTools = getToolStateChanges(
+			getCurrentTools(normalized),
+			this.agent.state.tools.map(toToolDeclaration),
+		);
+		if (changedTools.toolsAdded.length || changedTools.toolsRemoved.length) {
+			normalized.push({ role: "system", content: "", timestamp: Date.now(), ...changedTools });
+		}
+		if (model.contextWindow > 0 && estimateRequestInput(normalized, model) + reserve + 128 > model.contextWindow) {
+			throw new Error("CONTINUITY_BUDGET: candidate with live context does not fit; keeping original projection");
+		}
+	}
+
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
@@ -2925,7 +3108,7 @@ export class AgentSession {
 			request.thinkingLevel,
 			this.agent.streamFunction,
 			request.env,
-			this.settingsManager.getRetrySettings(),
+			this._retryPolicy(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
 			undefined, // sessionId
 		);
@@ -2966,9 +3149,12 @@ export class AgentSession {
 
 			const settings = this.settingsManager.getCompactionSettings(model);
 			const pathEntries = this.sessionManager.getBranch();
+			const leaf = this.sessionManager.getLeafId();
+			const host = this._continuityHost;
+			const continuity = host && prepareContinuity(pathEntries);
 
 			const preparation = prepareCompaction(pathEntries, settings);
-			if (!preparation) {
+			if (host ? !continuity : !preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
 				if (lastEntry?.type === "compaction") {
@@ -2979,7 +3165,7 @@ export class AgentSession {
 
 			let extensionCompaction: CompactionResult | undefined;
 
-			if (this._extensionRunner.hasHandlers("session_before_compact")) {
+			if (preparation && this._extensionRunner.hasHandlers("session_before_compact")) {
 				const result = (await this._extensionRunner.emit({
 					type: "session_before_compact",
 					preparation,
@@ -3002,12 +3188,26 @@ export class AgentSession {
 			}
 
 			let summary: string;
-			let firstKeptEntryId: string;
+			let firstKeptEntryId: string | null;
 			let tokensBefore: number;
 			let usage: Usage | undefined;
 			let details: unknown;
 
-			if (extensionCompaction) {
+			let checkCandidate: (() => void) | undefined;
+			if (host && continuity) {
+				if (fromExtension || this.sessionManager.getLeafId() !== leaf)
+					throw new Error("CONTINUITY_STALE: unvalidated compaction override or changed history");
+				const candidate = await this._buildContinuityCandidate(
+					host,
+					continuity,
+					model,
+					customInstructions,
+					this._compactionAbortController.signal,
+					"manual",
+				);
+				({ summary, usage, details, assertCurrent: checkCandidate } = candidate);
+				({ firstKeptEntryId, tokensBefore } = continuity);
+			} else if (extensionCompaction) {
 				// Extension provided compaction content
 				summary = extensionCompaction.summary;
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
@@ -3017,7 +3217,7 @@ export class AgentSession {
 			} else {
 				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
-					preparation,
+					preparation!,
 					model,
 					customInstructions,
 					this._compactionAbortController.signal,
@@ -3034,13 +3234,21 @@ export class AgentSession {
 				throw new Error("Compaction cancelled");
 			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			checkCandidate?.();
+			const compactionId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+			);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
 			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
+			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.id === compactionId) as
 				| CompactionEntry
 				| undefined;
 
@@ -3056,7 +3264,7 @@ export class AgentSession {
 
 			const compactionResult: CompactionResult = {
 				summary,
-				firstKeptEntryId,
+				firstKeptEntryId: firstKeptEntryId ?? compactionId,
 				tokensBefore,
 				estimatedTokensAfter,
 				usage,
@@ -3135,6 +3343,21 @@ export class AgentSession {
 	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
 	 */
 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+		// A local rejection already ran the preflight recovery, or the mutated provider payload
+		// failed afterward. Do not trigger another summary for the same blocked request.
+		if (assistantMessage.errorMessage?.includes(REQUEST_BUDGET_ERROR)) return false;
+		if (assistantMessage.stopReason === "error") {
+			const failure =
+				assistantMessage.providerFailure ??
+				classifyProviderFailure(assistantMessage.errorMessage, assistantMessage.provider);
+			if (
+				failure.kind === "auth" ||
+				failure.kind === "quota" ||
+				failure.kind === "invalid" ||
+				failure.kind === "cancelled"
+			)
+				return false;
+		}
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled) return false;
 
@@ -3294,8 +3517,11 @@ export class AgentSession {
 			}
 
 			const pathEntries = this.sessionManager.getBranch();
+			const leaf = this.sessionManager.getLeafId();
+			const host = this._continuityHost;
+			const continuity = host && prepareContinuity(pathEntries);
 			const preparation = prepareCompaction(pathEntries, settings);
-			if (!preparation) {
+			if (host ? !continuity : !preparation) {
 				return false;
 			}
 
@@ -3307,7 +3533,7 @@ export class AgentSession {
 
 			let extensionCompaction: CompactionResult | undefined;
 
-			if (this._extensionRunner.hasHandlers("session_before_compact")) {
+			if (preparation && this._extensionRunner.hasHandlers("session_before_compact")) {
 				const extensionResult = (await this._extensionRunner.emit({
 					type: "session_before_compact",
 					preparation,
@@ -3331,12 +3557,26 @@ export class AgentSession {
 			abortController.signal.throwIfAborted();
 
 			let summary: string;
-			let firstKeptEntryId: string;
+			let firstKeptEntryId: string | null;
 			let tokensBefore: number;
 			let usage: Usage | undefined;
 			let details: unknown;
 
-			if (extensionCompaction) {
+			let checkCandidate: (() => void) | undefined;
+			if (host && continuity) {
+				if (fromExtension || this.sessionManager.getLeafId() !== leaf)
+					throw new Error("CONTINUITY_STALE: unvalidated compaction override or changed history");
+				const candidate = await this._buildContinuityCandidate(
+					host,
+					continuity,
+					model,
+					undefined,
+					abortController.signal,
+					reason,
+				);
+				({ summary, usage, details, assertCurrent: checkCandidate } = candidate);
+				({ firstKeptEntryId, tokensBefore } = continuity);
+			} else if (extensionCompaction) {
 				// Extension provided compaction content
 				summary = extensionCompaction.summary;
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
@@ -3346,7 +3586,7 @@ export class AgentSession {
 			} else {
 				// Shared default summary generator, also used by manual compaction.
 				const compactResult = await this._runDefaultCompaction(
-					preparation,
+					preparation!,
 					model,
 					undefined,
 					abortController.signal,
@@ -3360,13 +3600,21 @@ export class AgentSession {
 			}
 			abortController.signal.throwIfAborted();
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			checkCandidate?.();
+			const compactionId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+			);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
 			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
+			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.id === compactionId) as
 				| CompactionEntry
 				| undefined;
 
@@ -3382,7 +3630,7 @@ export class AgentSession {
 
 			const result: CompactionResult = {
 				summary,
-				firstKeptEntryId,
+				firstKeptEntryId: firstKeptEntryId ?? compactionId,
 				tokensBefore,
 				estimatedTokensAfter,
 				usage,
@@ -3900,9 +4148,20 @@ export class AgentSession {
 	 * Context overflow errors are NOT retryable (handled by compaction instead).
 	 */
 	private _isRetryableError(message: AssistantMessage): boolean {
+		if (message.errorMessage?.includes(REQUEST_BUDGET_ERROR)) return false;
 		// Context overflow is handled by compaction, not retry.
 		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
-		return isRetryableAssistantError(message);
+		return (
+			isRetryableAssistantError(message) &&
+			canWaitForProviderRetry(message.providerFailure?.retryAfterMs, this._retryPolicy())
+		);
+	}
+
+	private _retryPolicy() {
+		return {
+			...this.settingsManager.getRetrySettings(),
+			maxProviderDelayMs: this.settingsManager.getProviderRetrySettings().maxRetryDelayMs,
+		};
 	}
 
 	/**
@@ -3966,27 +4225,28 @@ export class AgentSession {
 			return false;
 		}
 
-		const delayMs = retryDelayMs(settings, this._retryAttempt);
+		const delayMs = Math.max(retryDelayMs(settings, this._retryAttempt), message.providerFailure?.retryAfterMs ?? 0);
 
-		this._emit({
-			type: "auto_retry_start",
-			attempt: this._retryAttempt,
-			maxAttempts: settings.maxRetries,
-			delayMs,
-			errorMessage: message.errorMessage || "Unknown error",
-		});
-
-		// Keep the failed attempt in raw history while durably omitting it from model projection.
-		this._omitRecoveryAttempt(message);
-
-		// Wait with exponential backoff (abortable)
-		this._retryAbortController = new AbortController();
+		// Install the cancellation handle before notifying listeners that they can use it.
+		const retryAbort = new AbortController();
+		this._retryAbortController = retryAbort;
 		try {
-			await sleep(delayMs, this._retryAbortController.signal);
-		} catch {
-			// Aborted during sleep - emit end event so UI can clean up
-			this._finishCancelledRetry();
-			return false;
+			this._emit({
+				type: "auto_retry_start",
+				attempt: this._retryAttempt,
+				maxAttempts: settings.maxRetries,
+				delayMs,
+				errorMessage: message.errorMessage || "Unknown error",
+			});
+			// Keep the failed attempt in raw history while durably omitting it from model projection.
+			this._omitRecoveryAttempt(message);
+			try {
+				await sleep(delayMs, retryAbort.signal);
+			} catch {
+				// Aborted during sleep - emit end event so UI can clean up.
+				this._finishCancelledRetry();
+				return false;
+			}
 		} finally {
 			this._retryAbortController = undefined;
 		}
@@ -4258,7 +4518,7 @@ export class AgentSession {
 					replaceInstructions,
 					reserveTokens: branchSummarySettings.reserveTokens,
 					streamFn: this.agent.streamFunction,
-					retry: this.settingsManager.getRetrySettings(),
+					retry: this._retryPolicy(),
 					callbacks: this._summarizationRetryCallbacks({ source: "branchSummary" }),
 				});
 				if (result.aborted) {
@@ -4528,7 +4788,7 @@ export class AgentSession {
 			hint: options.hint,
 			signal: options.signal,
 			streamFn: this.agent.streamFunction,
-			retry: this.settingsManager.getRetrySettings(),
+			retry: this._retryPolicy(),
 			sessionId: this.sessionId,
 		});
 	}

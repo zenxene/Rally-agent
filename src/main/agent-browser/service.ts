@@ -12,7 +12,11 @@ import type { WebsiteAccounts } from "../website-accounts.ts";
 import type { ProcessRegistry } from "../supervisor/process-registry.ts";
 import { managedContext } from "./managed-context.ts";
 
+import { MODEL_RESULT_BYTES } from "../supervisor/payload-budget.ts";
+import { SnapshotPages, type SnapshotCursor } from "./snapshot-pages.ts";
+
 interface WindowState {
+	snapshotPages?: SnapshotPages;
 	view: AgentBrowserWindow;
 	page: Page;
 	pages: Map<string, Page>;
@@ -153,17 +157,25 @@ export class AgentBrowserService {
 		} finally { this.opening--; this.release(); }
 	}
 
-	async snapshot(id: string): Promise<BrowserObservation> {
+	async snapshot(id: string, cursor?: SnapshotCursor): Promise<BrowserObservation> {
 		const window = this.require(id), epoch = window.view.epoch;
 		return this.enqueue(window, async () => {
 			this.agent(window, epoch);
 			const document = window.view.document;
+			if (cursor) {
+				if (!window.snapshotPages || window.snapshotPages.id !== cursor.snapshotId) throw Error("快照已过期，请仅用 windowId 重新调用 browser_snapshot");
+				return window.snapshotPages.page(id, epoch, document, cursor.offset);
+			}
+			window.snapshotPages = undefined;
 			await this.capturePrivateValues(window);
 			const snapshot = await window.page.ariaSnapshot({ mode: "ai" });
 			this.agent(window, epoch);
 			if (document !== window.view.document) throw Error("页面已导航，请重新观察");
 			window.observed = document;
-			return { windowId: id, epoch, document, snapshot: this.redact(snapshot), tabs: this.tabs(window), downloads: [...window.downloads].map(([id, download]) => ({ id, name: this.redact(download.suggestedFilename()) })) };
+			const observation = { windowId: id, epoch, document, snapshot: this.redact(snapshot), tabs: this.tabs(window), downloads: [...window.downloads].map(([id, download]) => ({ id, name: this.redact(download.suggestedFilename()) })), accounts: this.accountsFor(id) };
+			if (Buffer.byteLength(JSON.stringify(observation)) <= MODEL_RESULT_BYTES) return observation;
+			window.snapshotPages = new SnapshotPages(observation);
+			return window.snapshotPages.page(id, epoch, document, 0);
 		});
 	}
 	async screenshot(id: string): Promise<string> {
@@ -238,7 +250,7 @@ export class AgentBrowserService {
 				this.agent(window, observation.epoch);
 				const resource = await store.importFile(`task:${window.view.taskId}`, path, [this.staging], "generated", signal);
 				return resourceRef(resource);
-			} finally { signal?.removeEventListener("abort", abort); await download.delete(); window.downloads.delete(id); await rm(directory, { recursive: true, force: true }); }
+			} finally { signal?.removeEventListener("abort", abort); await download.delete(); window.downloads.delete(id); window.snapshotPages = undefined; await rm(directory, { recursive: true, force: true }); }
 		});
 	}
 
@@ -450,7 +462,7 @@ export class AgentBrowserService {
 	private reference(window: WindowState, document: number): void {
 		if (window.observed !== document || window.view.document !== document) throw Error("页面引用已过期，请重新观察");
 	}
-	private invalidate(window: WindowState): void { window.view.document++; window.observed = undefined; window.frame = undefined; window.frames.clear(); }
+	private invalidate(window: WindowState): void { window.view.document++; window.snapshotPages = undefined; window.observed = undefined; window.frame = undefined; window.frames.clear(); }
 	private async capturePrivateValues(window: WindowState): Promise<boolean> {
 		let privateInput = false;
 		for (const value of this.accounts.privateValuesForHost()) this.secrets.add(value);

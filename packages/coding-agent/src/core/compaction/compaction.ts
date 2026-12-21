@@ -660,6 +660,7 @@ export async function completeSummarization(
 	// callers without a session ID, including branch summaries, receive a fresh routing ID.
 	const requestOptions: SimpleStreamOptions = {
 		...options,
+		...(retry?.enabled && { maxRetries: 0 }),
 		cacheRetention: "none",
 		sessionId: options.sessionId ?? uuidv7(),
 	};

@@ -11,6 +11,8 @@ import {
 	type SessionManager,
 } from "@rally/coding-agent";
 
+import { ToolNotExecuted } from "./worker-operations.ts";
+
 const ENTRY_TYPE = "rally-file-version-v1";
 const DELETE_ENTRY_TYPE = "rally-file-deleted-v1";
 
@@ -161,8 +163,15 @@ export function createVersionedFileTools(cwd: string, versions: FileVersions, as
 		} },
 		{ ...write, execute: (...args: Parameters<typeof write.execute>) => {
 			const signal = args[2];
+			let mayHaveMutated = false;
 			return createWriteToolDefinition(cwd, { operations: {
-				mkdir: async (dir) => { signal?.throwIfAborted(); assertWritable(dir); await mkdir(dir, { recursive: true }); },
+				mkdir: async (dir) => {
+					signal?.throwIfAborted(); assertWritable(dir);
+					// A recursive mkdir may create some parents before throwing. Only a
+					// successful no-op (undefined) proves it did not touch the filesystem.
+					mayHaveMutated = true;
+					mayHaveMutated = (await mkdir(dir, { recursive: true })) !== undefined;
+				},
 				writeFile: async (path, content) => {
 					await versions.assertFresh(path, signal);
 					let created = await lstat(path).then(() => false, (error: NodeJS.ErrnoException) => {
@@ -170,22 +179,27 @@ export function createVersionedFileTools(cwd: string, versions: FileVersions, as
 						throw error;
 					});
 					signal?.throwIfAborted(); assertWritable(path);
+					const madeParents = mayHaveMutated;
+					mayHaveMutated = true;
 					try { await writeFile(path, content, { encoding: "utf8", flag: created ? "wx" : "w" }); }
 					catch (error) {
 						if (!created || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 						// A competing creator won. Never claim its file as our own for the delete exception.
 						created = false;
+						mayHaveMutated = madeParents;
 						await versions.assertFresh(path, signal);
 						signal?.throwIfAborted(); assertWritable(path);
+						mayHaveMutated = true;
 						await writeFile(path, content, "utf8");
 					}
 					await versions.recordWrite(path, content, created);
 				},
-			} }).execute(...args);
+			} }).execute(...args).catch((error: unknown) => { throw mayHaveMutated ? error : new ToolNotExecuted(error); });
 		} },
 		{ ...edit, execute: (...args: Parameters<typeof edit.execute>) => {
 			const signal = args[2];
 			let source: FileVersion | undefined;
+			let writing = false;
 			return createEditToolDefinition(cwd, { operations: {
 				access: async (path) => {
 					await versions.assertFresh(path, signal);
@@ -201,10 +215,11 @@ export function createVersionedFileTools(cwd: string, versions: FileVersions, as
 				writeFile: async (path, content) => {
 					await versions.assertFresh(path, signal, source);
 					signal?.throwIfAborted(); assertWritable(path);
+					writing = true;
 					await writeFile(path, content, "utf8");
 					await versions.recordWrite(path, content);
 				},
-			} }).execute(...args);
+			} }).execute(...args).catch((error: unknown) => { throw writing ? error : new ToolNotExecuted(error); });
 		} },
 	] as const;
 }

@@ -40,7 +40,7 @@ const SETTING_GROUPS = [
       { id: "execution", label: "执行与批准", icon: Check, desc: "常规工位任务的启动批准策略" },
       { id: "general", label: "身份", icon: UserRound, desc: "名称、性格与工作方式" },
       { id: "memory", label: "记忆", icon: Brain, desc: "长期记忆的存储位置与管理" },
-      { id: "coach", label: "教练", icon: Brain, desc: "静默整理记忆，发现值得聊的点子" },
+      { id: "coach", label: "教练", icon: Brain, desc: "记忆整理、点子与自动静默接手" },
     ],
   },
   {

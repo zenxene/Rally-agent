@@ -19,6 +19,8 @@ describe("Rally slot priority and one user overflow slot", () => {
 	}
 	it("admits user continuation before system input and new work, with only one overflow", async () => {
 		const { active, idle, task, scheduler, order } = await setup(); const fresh = task(); const system = idle(); const user = idle(true); const another = idle(true); active.add("busy-1"); active.add("busy-2");
+		// Order the two user inputs explicitly rather than depending on wall-clock resolution.
+		user.inputs.at(-1)!.at = 100; another.inputs.at(-1)!.at = 200;
 		scheduler.tick(); expect(order).toEqual([user.id]); expect(another.queue?.reason).toBe("capacity"); expect(system.queue?.reason).toBe("capacity"); expect(fresh.queue?.reason).toBe("capacity");
 		active.delete("busy-1"); scheduler.tick(); expect(order).toEqual([user.id, another.id]);
 		active.delete("busy-2"); scheduler.tick(); expect(order).toHaveLength(2);

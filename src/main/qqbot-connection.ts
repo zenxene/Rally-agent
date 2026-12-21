@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { QQBot, type QQBotInboundMessage } from "@tencent-connect/qqbot-nodejs";
 import type { ImBotCredentials, ImBotState, QqBotSource } from "../shared/connections.ts";
 import type { CredentialVault } from "./credential-vault.ts";
+import { ImReplyNotSent } from "./im-reply.ts";
 
 type Saved = { appId: string; ciphertext: string; owner?: string };
 export type QqBotClient = Pick<QQBot, "on" | "start" | "stop" | "sendText">;
@@ -105,7 +106,7 @@ export class QqBotConnection {
 	}
 
 	async reply(source: QqBotSource, text: string): Promise<void> {
-		if (!this.canReply(source) || !this.client) throw Error("原 QQ 账号尚未连接，回复保留在收件箱");
+		if (!this.canReply(source) || !this.client) throw new ImReplyNotSent("原 QQ 账号尚未连接，回复保留在收件箱");
 		try {
 			await this.client.sendText({ scope: "c2c", targetId: source.chatId, msgId: source.messageId }, replyText(text));
 			this.error = undefined;

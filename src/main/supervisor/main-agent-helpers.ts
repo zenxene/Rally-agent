@@ -1,17 +1,14 @@
 // Pure helpers for MainAgent: conversation parsing over the event log, chat-line
 // reconstruction, and small shared predicates. No session or inbox state lives here.
 
-import { SessionManager } from "@rally/coding-agent";
 import type { ChatActivity, ChatDelivery, ChatLine, ChatRole, ConversationSummary } from "../../shared/ipc.ts";
 import type { ImSource } from "../../shared/connections.ts";
-import type { Quote, QuoteRef } from "../../shared/task.ts";
 import type { ResourceRef } from "../../shared/resources.ts";
 import type { LoggedEvent } from "./event-log.ts";
-import { dirname, extname } from "node:path";
 
 /** Tools the main agent may call: read-only file access only (docs 02 section 2). */
 export const MAIN_TOOLS = ["read", "grep", "find", "ls"];
-const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
+const QUERY_TOOLS = new Set([...MAIN_TOOLS, "chat_search", "record_read", "git_inspect", "github_read", "fetch_page", "web_search", "task_read", "schedule_list"]);
 export const NEW_CONVERSATION_COMPACTIONS = 4;
 /** The conversation that predates per-conversation uuid dirs; its session files sit in sessions/main itself. */
 export const LEGACY_CONVERSATION_ID = "legacy";
@@ -23,47 +20,6 @@ export interface ParsedConversation {
 	startedAt: number;
 	lines: Map<number, ChatLine>;
 }
-
-export function historyLines(events: readonly LoggedEvent[], messages: readonly ChatLine[], since = -Infinity, until = Infinity): ChatLine[] {
-	const lines = new Map<number, ChatLine>();
-	for (const event of events) {
-		if (event.kind !== "chat_message") continue;
-		const at = Number(event.data.at ?? event.at);
-		if (at < since || at > until) continue;
-		const line = chatLineFromEvent(event);
-		if (line) lines.set(Number(line.id.slice(1)), line);
-	}
-	// Live lines carry delivery and attachment updates that the last append may not hold yet.
-	for (const line of messages) if (line.at >= since && line.at <= until) lines.set(Number(line.id.slice(1)), line);
-	return [...lines.values()].sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
-}
-
-export function recentQuoteIds(messages: readonly ChatLine[]): string[] {
-	const ids: string[] = [];
-	for (let index = messages.length - 1; index >= 0 && ids.length < 5; index--) {
-		const line = messages[index];
-		if (line.role === "user" && line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled") ids.push(line.id);
-	}
-	return ids;
-}
-
-export function quoteLine(messages: readonly ChatLine[], ref: QuoteRef): Quote | null {
-	const index = messages.findIndex((line) => line.id === ref.id);
-	if (index === -1) return null;
-	const line = messages[index];
-	if (line.role !== "user" || line.delivery?.status === "queued" || line.delivery?.status === "cancelled") return null;
-	let text = line.text;
-	let kind: Quote["kind"] = "user";
-	if (ref.withProposal) {
-		const proposal = messages.slice(0, index).findLast(item => item.role !== "user" || !item.delivery || item.delivery.status === "done" || item.delivery.status === "processing");
-		if (proposal?.role === "assistant" && proposal.text.trim()) {
-			text = `${proposal.text}\n\n${line.text}`;
-			kind = "proposal";
-		} else return null;
-	}
-	return { messageId: line.id, kind, text, at: line.at, source: line.source, attachments: line.attachments?.map(ref => ({ ...ref })) };
-}
-
 
 export function listConversationSummaries(events: readonly LoggedEvent[]): ConversationSummary[] {
 	const { conversations, currentId } = parseConversations(events);
@@ -127,25 +83,14 @@ export function parseConversations(events: readonly LoggedEvent[]): { conversati
 }
 
 export function hasPendingInbox(messages: readonly ChatLine[]): boolean {
-	return messages.some(line => line.delivery?.status === "queued" || line.delivery?.status === "failed" ||
+	return messages.some(line => line.delivery?.status === "queued" || line.delivery?.status === "failed" || line.delivery?.status === "interrupted" ||
 		line.delivery?.reply && ["pending", "sending", "failed"].includes(line.delivery.reply.status));
 }
 
-/** Earlier segments may retain copies of compaction entries. Count each once, stopping at the UI threshold. */
-export function countCompactions(manager: SessionManager): number {
-	const ids = new Set<string>();
-	const visited = new Set<string>();
-	while (ids.size < NEW_CONVERSATION_COMPACTIONS) {
-		for (const entry of manager.getBranch()) if (entry.type === "compaction") ids.add(entry.id);
-		if (ids.size >= NEW_CONVERSATION_COMPACTIONS) break;
-		const header = manager.getHeader();
-		const parent = header?.parentSession;
-		if (!header?.segmentCompactionId || !parent || dirname(parent) !== manager.getSessionDir() || extname(parent) !== ".jsonl" || visited.has(parent)) break;
-		visited.add(parent);
-		try { manager = SessionManager.open(parent, manager.getSessionDir(), manager.getCwd()); }
-		catch { break; }
-	}
-	return ids.size;
+/** A line the model may treat as admitted user intent (not queued, cancelled or failed preflight). */
+export function admittedLine(line: ChatLine): boolean {
+	const status = line.delivery?.status;
+	return status !== "queued" && status !== "cancelled" && status !== "failed";
 }
 
 export function toolActivity(name: string): ChatActivity {

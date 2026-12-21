@@ -3,6 +3,7 @@ export interface JobRecord {
 	id: string;
 	taskId: string;
 	runId: string;
+	toolCallId?: string;
 	shell: "bash" | "powershell" | "ssh";
 	ssh?: { serverId: string; status: "running" | "exited" | "disconnected" | "closed"; exitSignal?: string; observed?: boolean };
 	command: string;

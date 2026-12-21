@@ -77,3 +77,78 @@ describe("limitMcpContent", () => {
 		expect(Array.from(head).length + Array.from(tail).length + Number(marker[1])).toBe(Array.from(text).length);
 	});
 });
+
+describe("recoverable MCP image budgets", () => {
+	it("preserves order for mixed results, caps count and aggregate, and saves exact original bytes for read", async () => {
+		const data = Buffer.alloc(600 * 1024, 0xab);
+		const part = { type: "image", mimeType: "image/png", data: data.toString("base64") } as const;
+		const saved: [string | Uint8Array, string][] = [];
+		const { content } = await limitMcpContent(
+			[part, image, part, { type: "text", text: "done" }],
+			async (bytes, ext) => {
+				saved.push([bytes, ext]);
+				return "/local/mcp-original.png";
+			},
+		);
+		expect(content.map((block) => block.type)).toEqual(["image", "image", "text", "text"]);
+		expect(saved).toHaveLength(1);
+		expect(Buffer.from(saved[0][0])).toEqual(data);
+		expect(saved[0][1]).toBe(".png");
+		expect(content[2]).toMatchObject({
+			type: "text",
+			text: expect.stringMatching(/image #3.*budget.*read.*mcp-original\.png/is),
+		});
+		const aggregate = await limitMcpContent([part, part], async () => "/local/second.png");
+		expect(aggregate.content.filter((b) => b.type === "image")).toHaveLength(1);
+	});
+	it("reports omissions and an unavailable original without suggesting replay or claiming a fake path", async () => {
+		const part = { type: "image" as const, mimeType: "image/png", data: "AAAA".repeat(400000) };
+		for (const saver of [
+			undefined,
+			async () => {
+				throw Error("disk full");
+			},
+		]) {
+			const { content } = await limitMcpContent([part], saver);
+			expect(content[0]).toMatchObject({
+				type: "text",
+				text: expect.stringMatching(/image #1.*budget.*unavailable/is),
+			});
+			expect(JSON.stringify(content)).not.toMatch(/"path"|\/tmp\/|base64/);
+		}
+	});
+});
+
+it("keeps image recovery actionable even when the surrounding long text cannot be saved", async () => {
+	const many = "长".repeat(20000);
+	const result = await limitMcpContent(
+		[{ type: "text", text: many }, image, image, image, { type: "text", text: many }],
+		async (_, ext) => {
+			if (ext === ".txt") throw Error("x".repeat(50000));
+			return "/local/read-me.png";
+		},
+	);
+	const text = result.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n");
+	expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MCP_OUTPUT_MAX_BYTES);
+	expect(text).toContain("Could not save");
+	expect(text).toContain("/local/read-me.png");
+});
+
+it("creates one line-indexed archive, keeping every original image without a file storm", async () => {
+	const images = Array.from({ length: 300 }, (_, index) => ({
+		...image,
+		data: Buffer.from(String(index)).toString("base64"),
+	}));
+	const saves: string[] = [];
+	const result = await limitMcpContent(images, async (data, ext) => {
+		expect(ext).toBe(".ndjson");
+		saves.push(String(data));
+		return "/local/batch.ndjson";
+	});
+	expect(result.content.map((b) => b.type)).toEqual(["image", "image", "text"]);
+	expect(saves).toHaveLength(1);
+	expect(saves[0].split("\n").map((line) => Buffer.from(JSON.parse(line).data, "base64").toString())).toEqual(
+		images.map((_, index) => String(index)),
+	);
+	expect(JSON.stringify(result.content)).toContain("/local/batch.ndjson");
+});

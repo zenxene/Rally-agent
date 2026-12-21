@@ -186,6 +186,7 @@ export function createApi(ipcRenderer: ClientTransport): RallyApi {
 		},
 		chat: {
 			getState: () => ipcRenderer.invoke(IpcChannel.chatState),
+			history: input => ipcRenderer.invoke(IpcChannel.chatHistory, input),
 			send: (text, attachments) => ipcRenderer.invoke(IpcChannel.chatSend, text, attachments),
 			abort: () => ipcRenderer.invoke(IpcChannel.chatAbort),
 			inbox: input => ipcRenderer.invoke(IpcChannel.chatInbox, input),
@@ -201,7 +202,7 @@ export function createApi(ipcRenderer: ClientTransport): RallyApi {
 		},
 		tasks: {
 			getState: () => ipcRenderer.invoke(IpcChannel.tasksState),
-			getDetail: (taskId) => ipcRenderer.invoke(IpcChannel.tasksDetail, taskId),
+			getDetail: (taskId, before) => ipcRenderer.invoke(IpcChannel.tasksDetail, taskId, ...(before === undefined ? [] : [before])),
 			approve: (taskId) => ipcRenderer.invoke(IpcChannel.tasksApprove, taskId),
 			cancel: (taskId) => ipcRenderer.invoke(IpcChannel.tasksCancel, taskId),
 			archive: (taskId, archived) => ipcRenderer.invoke(IpcChannel.tasksArchive, taskId, archived),

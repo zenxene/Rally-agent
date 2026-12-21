@@ -67,13 +67,13 @@ export class JobManager {
 		return Boolean(task && !task.ended && task.jobs?.some(job => job.status === "running" && job.backgroundedAt !== undefined && task.runs.some(run => run.id === job.runId && !run.endedAt)));
 	}
 
-	async execute(task: Task, run: TaskRun, shell: JobRecord["shell"], command: string, invocation: ProcessCommand, timeout?: number, signal?: AbortSignal) {
+	async execute(task: Task, run: TaskRun, shell: JobRecord["shell"], command: string, invocation: ProcessCommand, timeout?: number, signal?: AbortSignal, toolCallId?: string) {
 		if (this.disposed || task.ended || run.endedAt) throw new Error("TASK_ENDED: 任务或运行已结束");
 		if (this.failures.length) throw new Error("JOB_STATE_UNAVAILABLE: 上次作业收尾失败，请重启恢复");
 		signal?.throwIfAborted();
 		if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2147483)) throw new Error("JOB_TIMEOUT_INVALID: timeout 必须是正秒数，且不超过 2147483");
 		const foregroundSeconds = this.foregroundSeconds();
-		const record: JobRecord = { id: `J-${++this.sequence}`, taskId: task.id, runId: run.id, shell, command, cwd: task.cwd, status: "running", startedAt: Date.now() };
+		const record: JobRecord = { id: `J-${++this.sequence}`, taskId: task.id, runId: run.id, ...(toolCallId ? {toolCallId} : {}), shell, command, cwd: task.cwd, status: "running", startedAt: Date.now() };
 		mkdirSync(this.options.directory, { recursive: true });
 		const fd = openSync(this.logPath(record.id), "wx", 0o600);
 		try { this.options.store.recordJob(record, "job_started"); } catch (error) { closeSync(fd); throw error; }

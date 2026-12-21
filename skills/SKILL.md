@@ -11,7 +11,7 @@ description: >-
 ## 领域索引
 
 - 身份与头像：读取 [`references/identity.md`](references/identity.md)。
-- 记忆/点子教练：读取 [`references/coach.md`](references/coach.md)。
+- 记忆/点子教练、自动静默接手：读取 [`references/coach.md`](references/coach.md)。
 - 聊天模型提供商与选择：读取 [`references/model-provider.md`](references/model-provider.md)。
 - 图像生成与 `web_search`：读取 [`references/media-search.md`](references/media-search.md)。
 - MCP server 与风险/披露设置：读取 [`references/mcp.md`](references/mcp.md)。

@@ -46,6 +46,7 @@ export interface CoachOptions {
 	/** User activity survives main-conversation resets. */
 	lastUserAt(): number;
 	mainBusy(): boolean;
+	tryQuietHandoff(windowDay: number, current: () => boolean, signal: AbortSignal): Promise<boolean>;
 	tasks(): Task[];
 	schedules(): ScheduledTask[];
 	capabilities(): Promise<string>;
@@ -64,6 +65,7 @@ export class Coach {
 	private readonly random: () => number;
 	private timer?: ReturnType<typeof setInterval>;
 	private running?: Promise<void>;
+	private handoffAbort?: AbortController;
 	private session?: AgentSession;
 	private disposed = false;
 	private interrupted = false;
@@ -81,6 +83,7 @@ export class Coach {
 
 	async dispose(): Promise<void> {
 		this.disposed = true;
+		this.handoffAbort?.abort();
 		clearInterval(this.timer);
 		if (this.session) await closeRoleSession(this.session);
 		await this.running;
@@ -90,8 +93,19 @@ export class Coach {
 	async interrupt(): Promise<void> {
 		if (!this.running) return;
 		this.interrupted = true;
+		// A handoff only prepares a private candidate, not notebook edits. Fence it
+		// immediately; a slow provider must never hold a new user turn hostage.
+		if (this.handoffAbort) { this.handoffAbort.abort(); return; }
 		if (this.session) await closeRoleSession(this.session);
 		await this.running;
+	}
+
+	/** A saved policy change can invalidate a candidate even if changed back before the response. */
+	settingsChanged(previous: CoachSettings, next: CoachSettings): void {
+		if (!next.autoHandoff || previous.quietStart !== next.quietStart || previous.quietEnd !== next.quietEnd ||
+			(!previous.enabled && next.enabled) || previous.model?.provider !== next.model?.provider ||
+			previous.model?.model !== next.model?.model || previous.model?.thinkingLevel !== next.model?.thinkingLevel)
+			this.handoffAbort?.abort();
 	}
 
 	/** One scheduling decision. Safe to call at any time; overlapping calls share the active run. */
@@ -104,61 +118,94 @@ export class Coach {
 
 	private async decide(): Promise<void> {
 		const settings = this.options.settings();
-		if (this.disposed || !settings.enabled || !settings.model) return;
+		if (this.disposed || this.options.mainBusy() || (!settings.enabled && !settings.autoHandoff)) return;
 		const now = this.now();
-		const lastUserAt = this.options.lastUserAt();
-		if (this.options.mainBusy() || now - lastUserAt < SETTLE) return;
-		const quiet = inWindow(now, settings.quietStart, settings.quietEnd);
-		const lastMemory = this.lastRun("memory")?.at ?? 0;
-		if ((quiet && lastMemory < windowStart(now, settings.quietStart)) || now - lastMemory > DAY) {
-			await this.memoryRun(now);
-			const lines = conversationLines(this.options.messages());
-			if (!this.disposed && !this.interrupted && !this.options.mainBusy() && this.options.settings().enabled && this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
-			return;
+		const quiet = quietWindow(now, settings.quietStart, settings.quietEnd);
+		if (settings.enabled && settings.model) {
+			const settled = now - this.options.lastUserAt() >= SETTLE;
+			const lastMemory = this.lastRun("memory")?.at ?? 0;
+			if ((quiet && lastMemory < quiet.start) || now - lastMemory > DAY) {
+				if (!settled) return; // Memory is due: do not let a handoff race its idle delay.
+				await this.memoryRun(now); // Includes a normal skip, or completed rollback on failure.
+				const lines = conversationLines(this.options.messages());
+				if (!this.disposed && !this.interrupted && !this.options.mainBusy() && this.options.settings().enabled && this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
+			} else if (settled && !quiet && settings.ideasPerDay === 2 && now - (this.lastRun("idea")?.at ?? 0) > 4 * HOUR && this.random() < 1 / 240) {
+				const lines = conversationLines(this.options.messages());
+				if (this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
+			}
 		}
-		// The second idea of the day lands at an unplanned daytime moment, about four hours apart on average.
-		const lines = conversationLines(this.options.messages());
-		if (settings.ideasPerDay === 2 && !quiet && now - (this.lastRun("idea")?.at ?? 0) > 4 * HOUR && this.random() < 1 / 240 && this.ideaAllowed(settings, lines, now)) await this.ideaRun(lines);
+		// Exactly one scheduler owns all three maintenance jobs. Re-read after awaiting
+		// memory/ideas: an input, window boundary or policy edit may have intervened.
+		const latest = this.options.settings();
+		const window = quietWindow(this.now(), latest.quietStart, latest.quietEnd);
+		if (!window || !latest.autoHandoff || this.disposed || this.interrupted || this.options.mainBusy() ||
+			(latest.enabled && latest.model && (this.lastRun("memory")?.at ?? 0) < window.start)) return;
+		const abort = new AbortController();
+		this.handoffAbort = abort;
+		const end = setTimeout(() => abort.abort(), Math.max(0, window.end - this.now()));
+		try {
+			const current = () => {
+				const policy = this.options.settings();
+				return !abort.signal.aborted && !this.disposed && !this.interrupted && this.options.canRun?.() !== false &&
+					policy.autoHandoff && policy.quietStart === latest.quietStart && policy.quietEnd === latest.quietEnd &&
+					quietWindow(this.now(), policy.quietStart, policy.quietEnd)?.start === window.start;
+			};
+			// Moving the configured opening by a few minutes is not a new maintenance night.
+			const windowDay = new Date(window.start).setHours(0, 0, 0, 0);
+			await this.options.tryQuietHandoff(windowDay, current, abort.signal);
+		} finally { clearTimeout(end); this.handoffAbort = undefined; }
 	}
 
 	private lastRun(kind: "memory" | "idea") {
-		return this.options.events.ofKind("coach_run").findLast(event => event.data.kind === kind);
+		for (const event of this.options.events.scan({ kinds: ["coach_run"], key: "coach:" + kind, reverse: true })) return event;
+		return undefined;
 	}
 
 	private ideaAllowed(settings: CoachSettings, lines: ChatLine[], now: number): boolean {
+		if (!settings.ideasPerDay) return false;
 		const midnight = new Date(now).setHours(0, 0, 0, 0);
-		if (this.options.events.ofKind("coach_run").filter(event => event.data.kind === "idea" && event.at >= midnight).length >= settings.ideasPerDay) return false;
+		let count = 0;
+		for (const _event of this.options.events.scan({ kinds: ["coach_run"], key: "coach:idea", sinceAt: midnight, reverse: true })) {
+			if (++count >= settings.ideasPerDay) return false;
+		}
 		// Do not stack unprompted messages while the user has been away.
-		const raised = this.options.events.ofKind("idea_raised").at(-1)?.at;
-		return raised === undefined || lines.some(line => line.role === "user" && line.at > raised) || this.options.events.ofKind("user_seen").some(event => event.at > raised);
+		const raised = this.options.events.latest("idea_raised")?.at;
+		if (raised === undefined || lines.some(line => line.role === "user" && line.at > raised)) return true;
+		for (const _event of this.options.events.scan({ kinds: ["user_seen"], sinceAt: raised + 1, reverse: true })) return true;
+		return false;
 	}
 
 	private async memoryRun(now: number): Promise<void> {
 		const { memory, events } = this.options;
 		const since = now - DAY;
-		const lines = conversationLines(this.options.history(since, now));
-		const range = { inputSince: since, inputUntil: now, messageCount: lines.length };
-		if (!lines.some(line => line.role === "user")) { events.append("coach_run", { kind: "memory", result: "skipped", ...range }); return; }
-		// Review the complete rolling window, including overlap with a previous pass. A prior
-		// success may have covered only one conversation; it is not a global history cursor.
-		const batches: string[][] = [[]];
-		let size = 0;
-		for (const row of transcriptRows(lines, since, now)) {
-			if (size + row.length + 1 > TRANSCRIPT_CHARS && batches.at(-1)!.length) { batches.push([]); size = 0; }
-			batches.at(-1)!.push(row); size += row.length + 1;
-		}
-		const backup = memory.backup(now);
-		const summaries: string[] = [];
+		const range = { inputSince: since, inputUntil: now, messageCount: 0 };
 		const batchUsage: ReturnType<AgentSession["getSessionStats"]>[] = [];
+		let backup: string | undefined;
 		try {
+			const lines = conversationLines(this.options.history(since, now));
+			range.messageCount = lines.length;
+			if (!lines.some(line => line.role === "user")) { events.append("coach_run", { kind: "memory", result: "skipped", ...range }); return; }
+			// Review the complete rolling window, including overlap with a previous pass. A prior
+			// success may have covered only one conversation; it is not a global history cursor.
+			const batches: string[][] = [[]];
+			let size = 0;
+			for (const row of transcriptRows(lines, since, now)) {
+				if (size + row.length + 1 > TRANSCRIPT_CHARS && batches.at(-1)!.length) { batches.push([]); size = 0; }
+				batches.at(-1)!.push(row); size += row.length + 1;
+			}
+			backup = memory.backup(now);
+			const summaries: string[] = [];
+			const scheduleChanges = [];
+			for (const event of events.scan({ kinds: ["schedule_changed"], sinceAt: since + 1, reverse: true })) {
+				const plan = event.data.schedule as ScheduledTask | undefined;
+				scheduleChanges.push({ at: event.at, id: plan?.id ?? event.data.id, deleted: event.data.deleted, revision: plan?.revision,
+					title: plan?.title, timing: plan?.timing, enabled: plan?.enabled });
+				if (scheduleChanges.length === 50) break;
+			}
 			const background = [
 				`## Tasks in this period\n${taskDigest(this.options.tasks().filter(task => task.createdAt > since || (task.ended?.at ?? 0) > since))}`,
 				`## Scheduled plans\n${scheduleDigest(this.options.schedules())}`,
-				`## Schedule changes (bounded summaries)\n${clipText(JSON.stringify(events.ofKind("schedule_changed").filter(event => event.at > since).slice(-50).map(event => {
-					const plan = event.data.schedule as ScheduledTask | undefined;
-					return { at: event.at, id: plan?.id ?? event.data.id, deleted: event.data.deleted, revision: plan?.revision,
-						title: plan?.title, timing: plan?.timing, enabled: plan?.enabled };
-				})), 8000)}`,
+				`## Schedule changes (bounded summaries)\n${clipText(JSON.stringify(scheduleChanges.reverse()), 8000)}`,
 			].join("\n\n");
 			for (const [index, batch] of batches.entries()) {
 				if (this.interrupted || this.disposed || !this.options.settings().enabled) throw new Error("Coach interrupted");
@@ -181,7 +228,7 @@ export class Coach {
 			events.append("memory_changed", { actor: "coach" });
 			events.append("coach_run", { kind: "memory", result: "ok", startedAt: now, endedAt: this.now(), ...range, model: this.options.settings().model, usage: memoryUsage(batchUsage), summary: clipText(summary, 8000) });
 		} catch (error) {
-			memory.restore(backup);
+			if (backup !== undefined) memory.restore(backup);
 			events.append("coach_run", { kind: "memory", result: "failed", startedAt: now, endedAt: this.now(), ...range, model: this.options.settings().model, usage: memoryUsage(batchUsage), error: String(error).slice(0, 500) });
 		}
 	}
@@ -189,7 +236,7 @@ export class Coach {
 	private async ideaRun(lines: ChatLine[]): Promise<void> {
 		const { events, memory } = this.options;
 		const now = this.now();
-		const conversation = events.ofKind("chat_reset").at(-1)?.seq;
+		const conversation = events.latest("chat_reset")?.seq;
 		const tasks = this.options.tasks();
 		try {
 			const input = [
@@ -198,14 +245,14 @@ export class Coach {
 				`## Recent conversation\n${transcript(lines, now - LOOKBACK)}`,
 				`## Tasks (open, and finished in the last three days)\n${taskDigest(tasks.filter(task => !task.ended || task.ended.at > now - LOOKBACK))}`,
 				`## Scheduled plans\n${scheduleDigest(this.options.schedules())}`,
-				`## When the user was around (last seven days)\n${[...events.ofKind("user_seen").map(event => event.at), ...lines.filter(line => line.role === "user").map(line => line.at)].filter(at => at > now - 7 * DAY).sort().map(stamp).join(", ") || "(not seen)"}`,
-				`## Ideas raised in the last two weeks\n${events.ofKind("idea_raised").filter(event => event.at > now - 14 * DAY).map(event => `${stamp(event.at)} ${String(event.data.title)}: ${String(event.data.question)}`).join("\n") || "(none)"}`,
+				`## When the user was around (last seven days)\n${[...Array.from(events.scan({ kinds: ["user_seen"], sinceAt: now - 7 * DAY + 1 }), event => event.at), ...lines.filter(line => line.role === "user").map(line => line.at)].filter(at => at > now - 7 * DAY).sort().map(stamp).join(", ") || "(not seen)"}`,
+				`## Ideas raised in the last two weeks\n${Array.from(events.scan({ kinds: ["idea_raised"], sinceAt: now - 14 * DAY + 1 }), event => `${stamp(event.at)} ${String(event.data.title)}: ${String(event.data.question)}`).join("\n") || "(none)"}`,
 				`## What Rally can do\n${await this.options.capabilities()}`,
 			].join("\n\n");
 			const reply = await this.run(COACH_IDEA_PROMPT, input, this.options.agentDir, []);
 			if (this.interrupted || this.disposed || !this.options.settings().enabled) throw new Error("Coach interrupted");
 			// A conversation may have been replaced while the disposable idea session was running.
-			if (events.ofKind("chat_reset").at(-1)?.seq !== conversation) {
+			if (events.latest("chat_reset")?.seq !== conversation) {
 				events.append("coach_run", { kind: "idea", result: "skipped", reason: "conversation_changed", startedAt: now, endedAt: this.now(), model: this.options.settings().model, usage: this.usage });
 				return;
 			}
@@ -310,14 +357,22 @@ function ideaMessage(relayId: string, payload: object): string {
 }
 
 function minutes(time: string): number { return Number(time.slice(0, 2)) * 60 + Number(time.slice(3)); }
-function inWindow(now: number, start: string, end: string): boolean {
-	const date = new Date(now); const at = date.getHours() * 60 + date.getMinutes();
-	return minutes(start) < minutes(end) ? at >= minutes(start) && at < minutes(end) : at >= minutes(start) || at < minutes(end);
-}
-/** Most recent local occurrence of HH:mm at or before now. */
-function windowStart(now: number, start: string): number {
-	const at = new Date(now).setHours(Number(start.slice(0, 2)), Number(start.slice(3)), 0, 0);
-	return at <= now ? at : at - DAY;
+/** Both jobs use the same half-open local window. Calendar dates, rather than
+ * subtracting 24 hours, keep its identity stable across midnight and DST. */
+function quietWindow(now: number, start: string, end: string): { start: number; end: number } | undefined {
+	const from = minutes(start), to = minutes(end);
+	const opening = new Date(now), closing = new Date(now);
+	const at = opening.getHours() * 60 + opening.getMinutes();
+	if (from < to ? at < from || at >= to : at >= to && at < from) return;
+	if (from > to) {
+		if (at < to) opening.setDate(opening.getDate() - 1);
+		else closing.setDate(closing.getDate() + 1);
+	}
+	const startAt = opening.setHours(Math.floor(from / 60), from % 60, 0, 0);
+	const endAt = closing.setHours(Math.floor(to / 60), to % 60, 0, 0);
+	// Local clocks can skip or repeat an hour. Never reserve a window whose
+	// normalized opening is still ahead or whose first local closing has passed.
+	return startAt <= now && now < endAt ? { start: startAt, end: endAt } : undefined;
 }
 function stamp(at: number): string { return new Date(at).toLocaleString("sv-SE", { hour12: false }).slice(0, 16); }
 function clock(now: number): string { return `Current time: ${stamp(now)} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`; }
@@ -326,7 +381,8 @@ function clock(now: number): string { return `Current time: ${stamp(now)} (${Int
 function conversationLines(lines: ChatLine[]): ChatLine[] {
 	return lines.flatMap(line => {
 		if ((line.role !== "user" && line.role !== "assistant") || line.streaming || line.relayId ||
-			line.delivery?.status === "queued" || line.delivery?.status === "cancelled") return [];
+			line.delivery?.status === "queued" || line.delivery?.status === "cancelled" ||
+			(line.delivery?.status === "failed" && line.delivery.notStarted)) return [];
 		const text = line.role === "assistant" && line.blocks?.length
 			? line.blocks.flatMap(block => block.type === "text" ? [block.text] : []).join("") : line.text;
 		return text.trim() ? [{ id: line.id, role: line.role, at: line.at, text, streaming: false, source: line.source, replyTo: line.replyTo }] : [];

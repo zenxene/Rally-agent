@@ -21,7 +21,7 @@ test('recovery preserves old conversations and live tasks, releases deleted task
     events.append('chat_message', { n: 1, attachments: [old] });
     events.append('chat_reset', { conversationId: randomUUID() });
     events.append('chat_message', { n: 2, text: 'new conversation' });
-    const tasks = { list: () => [{ id: 'T-1', quotes: [], inputs: [], runs: [{ lastReport: { attachments: [task] } }] }], timeline: () => [] };
+    const tasks = { list: () => [{ id: 'T-1', quotes: [], inputs: [], runs: [{ lastReport: { attachments: [task] } }] }], attachedToolRefIds: () => [] };
     assert.equal(recoverResourceReferences(store, events, tasks), 0);
     const incoming = join(directory, 'resources', 'incoming', randomUUID());
     const orphan = join(directory, 'resources', 'blobs', 'a'.repeat(64));
@@ -36,7 +36,7 @@ test('recovery preserves old conversations and live tasks, releases deleted task
     assert.equal(await readFile(unrelated, 'utf8'), 'leftover');
     // Corrupt history cannot authorize pruning a reference recovered in a prior healthy run.
     events.warnings.push('damaged line');
-    recoverResourceReferences(store, events, { list: () => [], timeline: () => [] });
+    recoverResourceReferences(store, events, { list: () => [], attachedToolRefIds: () => [] });
     await store.sweep(Date.now() + 26 * 60 * 60 * 1000);
     assert.equal(store.get(task.id).state, 'ready');
   } finally { await store.close(); events.close(); await rm(directory, { recursive: true, force: true }); }

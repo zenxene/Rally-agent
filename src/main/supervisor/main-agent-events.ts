@@ -10,6 +10,7 @@ import { toolInput, toolOutput } from "../../shared/tools.ts";
 import { assistantContent } from "../../shared/conversation.ts";
 import type { EventLog } from "./event-log.ts";
 import { clipText } from "./payload-budget.ts";
+import { captureToolEvidence } from "./record-evidence.ts";
 import { clone, toolActivity } from "./main-agent-helpers.ts";
 import { existsSync, statSync } from "node:fs";
 
@@ -27,7 +28,9 @@ export interface MainSessionEventsHost {
 	setBusy(busy: boolean): void;
 	setActivity(activity: ChatActivity | null): void;
 	refreshHeader(): void;
-	noteCompaction(): void;
+	/** Journal compaction usage (router handoff accounting) after compaction/settle. */
+	updateUsage(manager: SessionManager): void;
+	trimConversation(): void;
 	addLine(role: ChatRole, text: string): ChatLine;
 	addSystemLine(text: string): void;
 	logLine(line: ChatLine): void;
@@ -37,9 +40,12 @@ export interface MainSessionEventsHost {
 	setPaused(paused: boolean): void;
 	inputError(): string | undefined;
 	setInputError(error: string | undefined): void;
-	onSettled?(aborted: boolean): void;
+	onSettled?(aborted: boolean, failedRelayIds?: readonly string[]): void;
 	available(): void;
-	clearQueuedRelays(): void;
+	/** Relay ids attempted this turn without acknowledgement; clears relay accounting. */
+	takeAttemptedRelays(): string[];
+	/** Acknowledge relays carried by a successfully stopped/tool-using reply. */
+	ackSelectedRelays(): void;
 }
 
 export class MainSessionEvents {
@@ -67,7 +73,7 @@ export class MainSessionEvents {
 				}
 				const settledSession = this.host.session();
 				if (event.result && !event.aborted && settledSession) {
-					this.host.noteCompaction();
+					this.host.updateUsage(settledSession.sessionManager);
 					this.rotateSession(settledSession.sessionManager);
 				}
 				this.host.refreshHeader();
@@ -86,11 +92,11 @@ export class MainSessionEvents {
 			case "agent_settled":
 				this.host.setHeader({ ...this.host.header(), loopResult: { outcome: event.aborted ? "aborted" : this.loopFailed ? "error" : "completed", at: Date.now() } });
 				this.host.emit({ type: "header", header: this.host.header() });
-				if (event.aborted && this.host.activeInput() && this.host.inputError() === undefined) this.host.setInputError("处理被中断，请检查已有进展后重试。");
+				if (event.aborted && this.host.activeInput() && this.host.inputError() === undefined) this.host.setInputError("处理被中断，请核对已有进展。");
 				this.contextBefore = undefined;
 				const liveSession = this.host.session();
-				if (liveSession) this.rotateSession(liveSession.sessionManager);
-				this.host.clearQueuedRelays();
+				if (liveSession) { this.host.updateUsage(liveSession.sessionManager); this.rotateSession(liveSession.sessionManager); }
+				const failedRelayIds = this.host.takeAttemptedRelays();
 				for (const line of new Set(this.toolLines.values())) {
 					for (const call of line.toolCalls ?? []) if (call.status === "running") { call.status = "interrupted"; call.endedAt = Date.now(); }
 					this.host.logLine(line); this.host.emit({ type: "message", message: clone(line) });
@@ -98,7 +104,7 @@ export class MainSessionEvents {
 				this.toolLines.clear();
 				this.host.refreshHeader();
 				this.host.setBusy(false);
-				this.host.onSettled?.(event.aborted);
+				this.host.onSettled?.(event.aborted, failedRelayIds.length ? failedRelayIds : undefined);
 				queueMicrotask(() => this.host.available());
 				return;
 			case "tool_execution_start": {
@@ -116,7 +122,7 @@ export class MainSessionEvents {
 				const line = this.toolLines.get(event.toolCallId);
 				const call = line?.toolCalls?.find((item) => item.id === event.toolCallId);
 				if (line && call) {
-					Object.assign(call, { status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result) });
+					Object.assign(call, { status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result), evidence: event.toolName === "record_read" ? undefined : captureToolEvidence(this.host.events, event.result) });
 					this.host.logLine(line); this.host.emit({ type: "message", message: clone(line) });
 				}
 				this.toolLines.delete(event.toolCallId);
@@ -149,13 +155,14 @@ export class MainSessionEvents {
 				this.finishStreaming();
 				if (this.host.activeInput() && !this.host.inboxPaused() && event.message.stopReason !== "error" && event.message.stopReason !== "aborted") this.host.setInputError(undefined);
 				this.loopFailed = event.message.stopReason === "error";
+				if (["stop", "toolUse"].includes(event.message.stopReason)) this.host.ackSelectedRelays();
 				if (event.message.stopReason === "error") {
 					const error = event.message.errorMessage || "模型未能完成这条消息。";
 					if (error.includes("CONTEXT_BUDGET_EXCEEDED")) this.host.setPaused(true);
 					if (this.host.activeInput()) this.host.setInputError(error);
 					this.host.addSystemLine(`模型调用失败：${error}`);
 				} else if (event.message.stopReason === "aborted" && this.host.activeInput() && this.host.inputError() === undefined) {
-					this.host.setInputError("处理被中断，请检查已有进展后重试。");
+					this.host.setInputError("处理被中断，请核对已有进展。");
 				}
 		}
 	}
@@ -184,7 +191,10 @@ export class MainSessionEvents {
 		if (!streaming) return;
 		Object.assign(streaming.line, assistantContent(message));
 		if (!streaming.line.text.trim() && !streaming.line.blocks?.length) return;
-		if (!this.host.messages.includes(streaming.line)) this.host.messages.push(streaming.line);
+		if (!this.host.messages.includes(streaming.line)) {
+			this.host.messages.push(streaming.line);
+			this.host.trimConversation();
+		}
 		this.host.emit({ type: "message", message: clone(streaming.line) });
 	}
 

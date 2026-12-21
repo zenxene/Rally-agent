@@ -228,13 +228,13 @@ const terminalHandlers = {
 // History conversations, read-only. The runtime owns one live main
 // conversation; past ones exist only as retained history split by
 // chat_reset events, so this derives summaries from those boundaries
-// plus MainAgent.history(). There is deliberately no switch operation:
-// restoring a past conversation as the live session is a runtime
-// feature, not something this list can fake.
+// plus MainAgent.history(). A silent Router handoff (upstream 0.6)
+// replaces the Router inside the same logical conversation and writes
+// no chat_reset, so it correctly does not split a segment here.
 function listSessions() {
 	const resets = supervisor.events.ofKind("chat_reset");
 	const current = supervisor.main.state().conversation;
-	const lines = supervisor.main.history().filter(
+	const lines = supervisor.main.history(0, Date.now()).filter(
 		(line) => line.delivery?.status !== "queued" && line.delivery?.status !== "cancelled",
 	);
 	interface Segment { id: string; startedAt: number; lines: typeof lines }

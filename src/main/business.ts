@@ -118,7 +118,7 @@ export function businessHandlers(
 		},
 		[IpcChannel.gateDecide]: (id: string, decision: "allow" | "deny") => {
 			supervisor.gates.decide(id, decision, "user", [], "用户点击确认卡片");
-			return supervisor.board();
+			return supervisor.board(false);
 		},
 		[IpcChannel.trustState]: trustState,
 		[IpcChannel.trustSet]: (path: string, trusted: boolean) => {
@@ -135,6 +135,7 @@ export function businessHandlers(
 			return skills.state(skillProjects());
 		},
 		[IpcChannel.chatState]: () => chat.state(),
+		[IpcChannel.chatHistory]: (input: unknown) => chat.historyPage(input),
 		[IpcChannel.chatSend]: (text: unknown, attachments?: string[]) => chat.send(typeof text === "string" ? text : "", attachments),
 		[IpcChannel.chatAbort]: () => chat.abort(),
 		[IpcChannel.chatInbox]: (input: unknown) => chat.updateInbox(input),
@@ -158,14 +159,15 @@ export function businessHandlers(
 			emit(IpcEvent.workspace, state);
 			return state;
 		},
-		[IpcChannel.tasksState]: () => supervisor.board(),
-		[IpcChannel.tasksDetail]: (taskId: unknown) => {
+		[IpcChannel.tasksState]: () => supervisor.board(false),
+		[IpcChannel.tasksDetail]: (taskId: unknown, before?: number) => {
+			if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw new Error("无效任务分页位置");
 			if (typeof taskId !== "string") throw new Error("无效任务编号");
 			const task = supervisor.store.get(taskId);
 			// Public 404 so sidecar clients (failure() masks plain Error
 			// messages) can tell a deleted task from a runtime failure.
 			if (!task) throw new PublicError("任务不存在或已删除", 404);
-			return supervisor.store.view(task);
+			return supervisor.store.view(task, Date.now(), before);
 		},
 		[IpcChannel.tasksApprove]: (taskId: unknown) => supervisor.approve(String(taskId)),
 		[IpcChannel.tasksCancel]: (taskId: unknown) => supervisor.cancel(String(taskId)),

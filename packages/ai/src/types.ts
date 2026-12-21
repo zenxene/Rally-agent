@@ -30,6 +30,7 @@ import type {
 import type { AssistantMessageDiagnostic } from "./utils/diagnostics.ts";
 import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 import type { ClientIdentity } from "./utils/identity.ts";
+import type { ProviderFailure } from "./utils/retry.ts";
 
 export type {
 	AnthropicAllowedFallbackModel,
@@ -607,6 +608,8 @@ export interface AssistantMessage {
 	stopReason: StopReason;
 	deferred?: DeferredHandle;
 	errorMessage?: string;
+	/** Redacted retry metadata from a structured provider error, when available. */
+	providerFailure?: ProviderFailure;
 	rawStopReason?: string;
 	/**
 	 * Provider indication of whether the model explicitly ended its turn.

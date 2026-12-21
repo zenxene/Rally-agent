@@ -489,16 +489,18 @@ describe("AgentSession compaction characterization", () => {
 			const order: string[] = [];
 			const observedSettings: unknown[] = [];
 			const harness = await createHarness({
-				models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
+				// Keep the same compaction threshold (2200) and leave room for the retained
+				// tool result under the more conservative final request estimate.
+				models: [{ id: "faux-1", contextWindow: 3800, maxTokens: 100 }],
 				settings: {
 					compaction: modelOverride
 						? {
 								enabled: true,
 								reserveTokens: 0,
 								keepRecentTokens: 20000,
-								modelOverrides: { "faux/faux-1": { reserveTokens: 400, keepRecentTokens: 1750 } },
+								modelOverrides: { "faux/faux-1": { reserveTokens: 1600, keepRecentTokens: 1750 } },
 							}
-						: { enabled: true, reserveTokens: 400, keepRecentTokens: 1750 },
+						: { enabled: true, reserveTokens: 1600, keepRecentTokens: 1750 },
 				},
 				tools: [largeTool],
 				extensionFactories: [
@@ -536,8 +538,8 @@ describe("AgentSession compaction characterization", () => {
 			const agentStartsBefore = harness.eventsOfType("agent_start").length;
 			await harness.session.prompt("run the large tool");
 
-			expect(order.slice(0, 2)).toEqual(["compaction", "provider"]);
-			expect(observedSettings[0]).toEqual({ enabled: true, reserveTokens: 400, keepRecentTokens: 1750 });
+			expect(order.slice(0, 2), JSON.stringify(harness.session.messages.at(-1))).toEqual(["compaction", "provider"]);
+			expect(observedSettings[0]).toEqual({ enabled: true, reserveTokens: 1600, keepRecentTokens: 1750 });
 			expect(harness.eventsOfType("agent_start")).toHaveLength(agentStartsBefore + 1);
 			expect(harness.eventsOfType("compaction_start").at(-1)).toEqual({
 				type: "compaction_start",
@@ -569,8 +571,8 @@ describe("AgentSession compaction characterization", () => {
 			releaseCompaction = resolve;
 		});
 		const harness = await createHarness({
-			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1750 } },
+			models: [{ id: "faux-1", contextWindow: 3800, maxTokens: 100 }],
+			settings: { compaction: { enabled: true, reserveTokens: 1600, keepRecentTokens: 1750 } },
 			tools: [largeTool],
 			extensionFactories: [
 				(pi) => {
@@ -610,7 +612,7 @@ describe("AgentSession compaction characterization", () => {
 		releaseCompaction();
 		await promptPromise;
 
-		expect(resumedRequest).toContain("change direction");
+		expect(resumedRequest, JSON.stringify(harness.session.messages.at(-1))).toContain("change direction");
 		expect(harness.faux.state.callCount).toBe(4);
 	});
 

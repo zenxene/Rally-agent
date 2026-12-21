@@ -36,14 +36,16 @@ interface RelayRecord extends RelayMessage {
 	systemLine?: string;
 }
 
+const MAX_AUTOMATIC_DELIVERY_FAILURES = 3;
+
 /** The event log is the outbox; only model-context consumption acknowledges delivery. */
 export class Relay {
 	private readonly main: RelayTransport;
 	private readonly events: EventLog;
 	private readonly store: Pick<TaskStore, "get">;
 	private readonly pending = new Map<string, RelayRecord>();
-	private readonly sources = new Map<string, string>();
-	private readonly submitted = new Map<string, RelayMode>();
+	private readonly deliveryFailures = new Map<string, number>();
+		private readonly submitted = new Map<string, RelayMode>();
 	private readonly deliveredGates = new Set<string>();
 	private readonly deliveredQuestions = new Set<string>();
 	private timer: NodeJS.Timeout | null = null;
@@ -56,18 +58,27 @@ export class Relay {
 
 	constructor(main: RelayTransport, events: EventLog, store: Pick<TaskStore, "get">) {
 		this.main = main; this.events = events; this.store = store;
-		// Legacy logs lack payloads and receipts. Begin reliable source recovery at this version's boundary.
-		this.cursor = events.ofKind("relay_started")[0]?.seq ?? events.append("relay_started", { version: 1 }).seq;
-		for (const event of events.all()) {
-			if (typeof event.data.relayId === "string") this.nextId = Math.max(this.nextId, Number(event.data.relayId.slice(2)) + 1 || 1);
-			if ((event.kind === "relay_enqueued" || event.kind === "notice_enqueued") && isRecord(event.data.item)) {
-				const item = event.data.item;
-				this.pending.set(item.id, item);
-				for (const source of item.sources) this.sources.set(source, item.id);
-			} else if (event.kind === "relay_delivered" || event.kind === "relay_discarded") this.pending.delete(String(event.data.relayId));
+		const checkpoint = events.latest("relay_checkpoint");
+		const through = checkpoint?.data.through;
+		if (typeof through === "number" && Number.isSafeInteger(through) && through >= 0 && through < checkpoint!.seq &&
+			checkpoint!.data.prefixHash === events.prefixHash(through)) this.cursor = through;
+		else {
+			let start: number | undefined;
+			for (const event of events.scan({ kinds: ["relay_started"] })) { start = event.seq; break; }
+			this.cursor = start ?? events.append("relay_started", { version: 1 }).seq;
+		}
+		this.nextId = events.lastRelayId() + 1;
+		for (const id of events.relayPendingIds()) {
+			for (const event of events.scan({key:"relay:" + id,kinds:["relay_enqueued","notice_enqueued","relay_failed"]})) {
+				if (isRecord(event.data.item)) this.pending.set(id,event.data.item);
+				else if(event.kind === "relay_failed" && this.pending.has(id)) this.recordDeliveryFailure(id,event.data.userTurnOnly === true);
+			}
 		}
 	}
 
+	/** IDs only. Delivery/parked status is host-owned and never reconstructed from a handoff. */
+	handoffState() { return [...this.pending.keys()].map(id => ({ id, state: this.canRetry(id) ? "pending" : "user_turn_only" })); }
+	routerChanged(): void { this.submitted.clear(); this.available(); }
 	start(): void {
 		if (this.disposed) return;
 		this.captureSources();
@@ -91,12 +102,13 @@ export class Relay {
 	private capturePendingSources(): void {
 		const interrupted: Task[] = [];
 		const interruptedSources: string[] = [];
-		let nextCursor = this.cursor;
-		for (const event of [...this.events.all()]) {
-			if (event.seq <= this.cursor) continue;
+		const nextCursor = this.events.lastSeq();
+		let traversed = false;
+		for (const event of this.events.scan({ key:"relay:source-candidate", afterSeq: this.cursor, toSeq: nextCursor })) {
+			traversed = true;
 			const source = `event:${event.seq}`;
 			const task = event.data.task as Task | undefined;
-			if (task?.id && this.store.get(task.id) && !this.sources.has(source)) {
+			if (task?.id && this.store.get(task.id) && !this.sourceId(source)) {
 				if (event.kind === "task_report") {
 					if (event.data.attentionOpened && task.attention) this.enqueue({ kind: "worker_question", task, attention: task.attention }, [source]);
 					else if (!event.data.attentionId && ["ready", "blocked", "failed", "dropped"].includes(String(event.data.state)))
@@ -119,14 +131,14 @@ export class Relay {
 					if (gate?.decision?.actor === "user") this.notice(`用户${gate.decision.value === "allow" ? "允许" : "拒绝"}了 ${gate.id}（${task.id}）。`, source);
 				}
 			}
-			nextCursor = event.seq;
 		}
 		if (interrupted.length) this.enqueue({ kind: "interrupted", tasks: interrupted }, interruptedSources);
+		if (traversed) this.events.append("relay_checkpoint", { through:nextCursor, prefixHash:this.events.prefixHash(nextCursor) });
 		this.cursor = nextCursor;
 	}
 
 	enqueue(input: RelayInput, sources: string[] = []): string {
-		const existing = sources.map((source) => this.sources.get(source)).find(Boolean);
+		const existing = sources.map((source) => this.sourceId(source)).find(Boolean);
 		if (existing) return existing;
 		const id = `R-${this.nextId++}`;
 		const systemLine = input.kind === "worker_question" ? `${input.task.id} 提问：${input.attention.question}`
@@ -144,7 +156,7 @@ export class Relay {
 	}
 
 	notice(text: string, source?: string): void {
-		if (source && this.sources.has(source)) return;
+		if (source && this.sourceId(source)) return;
 		const id = `R-${this.nextId++}`;
 		this.persist({ id, kind: "notice", sources: source ? [source] : [], text: `<rally-notice relayId="${id}">${text}</rally-notice>` });
 		this.available();
@@ -164,7 +176,7 @@ export class Relay {
 			const item = this.pending.get(id);
 			if (!item) continue;
 			this.events.append("relay_delivered", { relayId: id, mode: this.submitted.get(id) ?? (item.kind === "notice" ? "notice" : "turn") });
-			this.pending.delete(id); this.submitted.delete(id);
+			this.pending.delete(id); this.submitted.delete(id); this.deliveryFailures.delete(id);
 			if (item.gateId) this.deliveredGates.add(item.gateId);
 			if (item.questionId) this.deliveredQuestions.add(item.questionId);
 		}
@@ -174,7 +186,14 @@ export class Relay {
 	takeDeliveredGates(): string[] { const ids = [...this.deliveredGates]; this.deliveredGates.clear(); return ids; }
 	takeDeliveredQuestions(): string[] { const ids = [...this.deliveredQuestions]; this.deliveredQuestions.clear(); return ids; }
 
-	settled(aborted: boolean): void {
+	settled(aborted: boolean, failedRelayIds: readonly string[] = []): void {
+		const parked = [...new Set(failedRelayIds)].filter(id => this.pending.has(id));
+		if (parked.length) {
+			// The model turn already had its own retry policy. Do not start a second
+			// retry loop by making the same unread data wake another model turn.
+			for (const id of parked) this.recordDeliveryFailure(id, true);
+			this.events.append("relay_failed", { relayIds: parked, userTurnOnly: true, error: aborted ? "Relay turn cancelled" : "Model turn ended before acknowledging relay" });
+		}
 		this.submitted.clear();
 		if (aborted) {
 			if (this.timer) clearTimeout(this.timer);
@@ -185,7 +204,7 @@ export class Relay {
 	available(): void {
 		if (!this.started || this.disposed || !this.main.canReceiveRelay()) return;
 		this.flush("notice");
-		if (![...this.pending.values()].some((item) => item.kind !== "notice" && !this.submitted.has(item.id))) return;
+		if (![...this.pending.values()].some((item) => item.kind !== "notice" && !this.submitted.has(item.id) && this.canRetry(item.id))) return;
 		if (this.main.isBusy()) this.flush("steer");
 		else this.schedule(2000);
 	}
@@ -194,8 +213,9 @@ export class Relay {
 	async prepareUserTurn(): Promise<void> {
 		if (!this.started || this.disposed) return;
 		this.captureSources();
-		await this.flush("notice");
-		await this.flush("nextTurn");
+		// An actual user turn can read retained facts without another autonomous wake.
+		await this.flush("notice", true);
+		await this.flush("nextTurn", true);
 	}
 
 	dispose(): void {
@@ -204,12 +224,16 @@ export class Relay {
 		this.timer = null;
 	}
 
+	private sourceId(source:string): string | undefined {
+		for(const event of this.events.scan({key:"relay-source:" + source,kinds:["relay_enqueued","notice_enqueued"],reverse:true}))
+			if(isRecord(event.data.item)) return event.data.item.id;
+	}
+
 	private persist(item: RelayRecord): void {
 		item.text = boundedRelay(item.text, join(dirname(this.events.activeFile()), "relay-details"));
 		if (item.systemLine) item.systemLine = clipText(item.systemLine, 2000);
 		this.events.append(item.kind === "notice" ? "notice_enqueued" : "relay_enqueued", { relayId: item.id, kind: item.kind, item });
 		this.pending.set(item.id, item);
-		for (const source of item.sources) this.sources.set(source, item.id);
 	}
 
 	private schedule(delay: number): void {
@@ -221,7 +245,16 @@ export class Relay {
 		this.timer.unref();
 	}
 
-	private flush(mode: RelayMode): void | Promise<void> {
+	private canRetry(id: string): boolean {
+		return (this.deliveryFailures.get(id) ?? 0) < MAX_AUTOMATIC_DELIVERY_FAILURES;
+	}
+
+	private recordDeliveryFailure(id: string, userTurnOnly = false): void {
+		this.deliveryFailures.set(id, userTurnOnly ? MAX_AUTOMATIC_DELIVERY_FAILURES :
+			Math.min(MAX_AUTOMATIC_DELIVERY_FAILURES, (this.deliveryFailures.get(id) ?? 0) + 1));
+	}
+
+	private flush(mode: RelayMode, userTurn = false): void | Promise<void> {
 		if (this.disposed || !this.main.canReceiveRelay()) return;
 		// Only one batch per model turn. Repeated busy notifications must not queue
 		// an unlimited series of individually bounded steer messages.
@@ -234,9 +267,10 @@ export class Relay {
 			if ((item.taskId && !task) || (item.questionId && (task?.ended || task?.attention?.id !== item.questionId)) ||
 				(item.gateId && !task?.gates?.some((gate) => gate.id === item.gateId && !gate.decision))) {
 				this.events.append("relay_discarded", { relayId: item.id, reason: "request_no_longer_pending" });
-				this.pending.delete(item.id);
+				this.pending.delete(item.id); this.deliveryFailures.delete(item.id);
 				continue;
 			}
+			if (!userTurn && !this.canRetry(item.id)) continue;
 			item.text = boundedRelay(item.text, join(dirname(this.events.activeFile()), "relay-details"));
 			const size = Buffer.byteLength(item.text, "utf8");
 			if (items.length && bytes + size > 24 * 1024) break;
@@ -248,13 +282,15 @@ export class Relay {
 		for (const item of items) this.submitted.set(item.id, mode);
 		return this.main.sendRelay(items.map(({ id, text }) => ({ id, text })), mode).catch((error: unknown) => {
 			if (this.disposed) return;
-			const remaining = items.filter((item) => this.pending.has(item.id));
+			const remaining = items.filter((item) => this.pending.has(item.id) && this.submitted.has(item.id));
 			if (!remaining.length) return;
-			this.submitted.clear();
+			for (const { id } of remaining) { this.submitted.delete(id); this.recordDeliveryFailure(id); }
 			try { this.events.append("relay_failed", { relayIds: remaining.map((item) => item.id), error: String(error) }); }
-			catch (failure) { console.error("Relay failure could not be persisted", failure); }
-			this.schedule(this.retryDelay);
-			this.retryDelay = Math.min(this.retryDelay * 2, 30000);
+			catch (failure) { console.error("Relay failure could not be persisted", failure); return; }
+			if ([...this.pending.keys()].some(id => !this.submitted.has(id) && this.canRetry(id))) {
+				this.schedule(this.retryDelay);
+				this.retryDelay = Math.min(this.retryDelay * 2, 30000);
+			}
 		});
 	}
 }
