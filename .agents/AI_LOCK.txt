@@ -1,0 +1,3 @@
+# AI_LOCK — 多 agent 共享锁占位（协议见 AGENTS.md「多 agent 共享锁协议」）
+# 格式: agent: <名> | files: <文件，逗号分隔> | since: <时间> | task: <一句话>
+# 当前占位（无占位时只保留本注释）:
