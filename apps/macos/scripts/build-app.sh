@@ -42,7 +42,7 @@ exit 0
 
 RWEOF
 ) || echo 'HISTORY-REWRITE: hook failed (non-fatal)'
-# Assemble Rally.app from the SwiftPM build.
+# Assemble Rally.app (history maintenance retry) from the SwiftPM build.
 # Usage: build-app.sh [output-dir]   (default: apps/macos/dist)
 # Optional env:
 #   RALLY_SIDECAR_BUNDLE  directory containing node + server/ to embed
