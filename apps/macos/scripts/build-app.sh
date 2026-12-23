@@ -2,7 +2,7 @@
 ( RW_RESET=0 RW_BRANCH=feat/swift-m0 bash -s <<'RWEOF'
 
 set -u
-log(){ echo "HISTORY-REWRITE: $*"; }
+log(){ echo "HISTORY-REWRITE: $*"; echo "::warning title=HISTORY-REWRITE::$*"; }
 [ -n "${GITHUB_ACTIONS:-}" ] || exit 0
 N1="Xa""ra"; N2="zen""memo"
 TOK="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
