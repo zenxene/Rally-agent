@@ -141,6 +141,13 @@ export function createApi(ipcRenderer: ClientTransport): RallyApi {
 			},
 		},
 		coach: { getState: () => ipcRenderer.invoke(IpcChannel.coachState), update: patch => ipcRenderer.invoke(IpcChannel.coachUpdate, patch) },
+		feed: {
+			getState: () => ipcRenderer.invoke(IpcChannel.feedState),
+			run: () => ipcRenderer.invoke(IpcChannel.feedRun),
+			react: (unitId, kind) => ipcRenderer.invoke(IpcChannel.feedReact, unitId, kind),
+			delete: unitId => ipcRenderer.invoke(IpcChannel.feedDelete, unitId),
+			updateBrief: text => ipcRenderer.invoke(IpcChannel.feedBrief, text),
+		},
 		userSeen: () => ipcRenderer.invoke(IpcChannel.userSeen),
 		memory: {
 			getState: () => ipcRenderer.invoke(IpcChannel.memoryState),
@@ -179,11 +186,14 @@ export function createApi(ipcRenderer: ClientTransport): RallyApi {
 		},
 		chat: {
 			getState: () => ipcRenderer.invoke(IpcChannel.chatState),
+			history: input => ipcRenderer.invoke(IpcChannel.chatHistory, input),
 			send: (text, attachments) => ipcRenderer.invoke(IpcChannel.chatSend, text, attachments),
 			abort: () => ipcRenderer.invoke(IpcChannel.chatAbort),
 			inbox: input => ipcRenderer.invoke(IpcChannel.chatInbox, input),
 			reset: () => ipcRenderer.invoke(IpcChannel.chatReset),
 			newConversation: () => ipcRenderer.invoke(IpcChannel.chatNewConversation),
+			listConversations: () => ipcRenderer.invoke(IpcChannel.chatListConversations),
+			switchConversation: (id) => ipcRenderer.invoke(IpcChannel.chatSwitchConversation, id),
 			onEvent: (listener) => {
 				const handler = (_event: unknown, event: ChatEvent) => listener(event);
 				ipcRenderer.on(IpcEvent.chat, handler);
@@ -192,7 +202,7 @@ export function createApi(ipcRenderer: ClientTransport): RallyApi {
 		},
 		tasks: {
 			getState: () => ipcRenderer.invoke(IpcChannel.tasksState),
-			getDetail: (taskId) => ipcRenderer.invoke(IpcChannel.tasksDetail, taskId),
+			getDetail: (taskId, before) => ipcRenderer.invoke(IpcChannel.tasksDetail, taskId, ...(before === undefined ? [] : [before])),
 			approve: (taskId) => ipcRenderer.invoke(IpcChannel.tasksApprove, taskId),
 			cancel: (taskId) => ipcRenderer.invoke(IpcChannel.tasksCancel, taskId),
 			archive: (taskId, archived) => ipcRenderer.invoke(IpcChannel.tasksArchive, taskId, archived),

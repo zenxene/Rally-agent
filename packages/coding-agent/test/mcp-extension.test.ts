@@ -15,6 +15,7 @@ import {
 import { createInMemoryTransportPair, type InMemoryTransport } from "@rally/mcp/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
+import { createReadTool } from "../src/core/tools/read.ts";
 import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
 import {
 	addMcpServerConfig,
@@ -416,6 +417,29 @@ describe("MCP tools", () => {
 			{ type: "image", data: "AAAA", mimeType: "image/png" },
 		]);
 		expect(saved).toEqual([[Buffer.from("%PDF"), ".pdf"]]);
+	});
+
+	it("recovers an omitted embedded MCP image with the advertised local read call, without re-executing the tool", async () => {
+		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
+		const image = { type: "image" as const, mimeType: "image/png", data };
+		const converted = await convertMcpResult("fixture", "write-once", {
+			content: [
+				image,
+				image,
+				{ type: "resource", resource: { uri: "fixture://third", mimeType: "image/png", blob: data } },
+			],
+		});
+		const notice = converted.content.find((b) => b.type === "text")?.text ?? "";
+		const receipt = /read\((\{.*\})\)/.exec(notice);
+		expect(receipt).not.toBeNull();
+		const args: { path: string } = JSON.parse(receipt![1]);
+		try {
+			expect(readFileSync(args.path)).toEqual(Buffer.from(data, "base64"));
+			const recovered = await createReadTool(tmpdir()).execute("read-original", args);
+			expect(recovered.content.find((b) => b.type === "image")?.mimeType).toBe("image/png");
+		} finally {
+			rmSync(args.path, { force: true });
+		}
 	});
 
 	it("cuts the middle of model-facing text over 20KB and keeps the full result for scripts", async () => {

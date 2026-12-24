@@ -17,10 +17,10 @@ describe("coach production sessions with offline provider", () => {
     for (const harness of new Set(sessions.map(session => session.harness))) harness.cleanup();
     vi.restoreAllMocks();
   });
-  async function setup() {
+  async function setup(maxTokens?: number) {
     let now = new Date(2026, 11, 2, 2, 0, 0).getTime();
     vi.spyOn(Date, "now").mockImplementation(() => now);
-    const harness = await createHarness({ provider: "coach-test", models: [{ id: "coach" }] });
+    const harness = await createHarness({ provider: "coach-test", models: [{ id: "coach", maxTokens }] });
     const paths = resolveRallyPaths(join(harness.tempDir, "home")); ensureRallyDirs(paths);
     writeFileSync(join(paths.agentDir, "settings.json"), JSON.stringify({ retry: { enabled: false }, cacheWarming: "off" }));
     const open = async () => {
@@ -41,6 +41,85 @@ describe("coach production sessions with offline provider", () => {
     supervisor.coachSettings.update({ enabled: true, model: { provider: "coach-test", model: "coach", thinkingLevel: "off" }, ideasPerDay: 0 });
     return { supervisor, harness, paths, now, open, advance: (ms: number) => { now += ms; } };
   }
+  it("ordinary compression keeps the latest correction without waking either Coach", async () => {
+    const { supervisor, harness, paths, advance } = await setup(2048);
+    advance(48 * 60 * 60_000);
+    const latest = "更正：不要发群，只写草稿";
+    let compactions = 0;
+    for (let round = 1; round <= 4; round++) {
+      harness.setResponses([
+        fauxAssistantMessage(`收到第 ${round} 轮修订`),
+        context => {
+          compactions++;
+          expect(getCurrentTools(context.messages)).toEqual([]);
+          const input = JSON.parse(getMessageText(context.messages.findLast(message => message.role === "user")));
+          const refs = input.required.map((source: { ref: string }) => source.ref);
+          if (round === 4) expect(input.required.some((item: { text: string }) => item.text === latest)).toBe(true);
+          return fauxAssistantMessage(JSON.stringify({
+            sections: { focus: [{ text: `第 ${round} 轮工作摘要`, refs }], requirements: [], state: [], decisions: [], open: [], lookup: [] },
+          }));
+        },
+      ]);
+      await supervisor.main.send(round === 4 ? latest : `补充要求 ${round}`);
+      await vi.waitFor(() => {
+        expect(supervisor.main.state().messages.some(line => line.text === `收到第 ${round} 轮修订`)).toBe(true);
+        expect(supervisor.main.isBusy()).toBe(false);
+        expect(supervisor.main.canReceiveRelay()).toBe(true);
+      });
+      expect(await supervisor.main.reset(), supervisor.main.state().messages.at(-1)?.text).toBe(true);
+    }
+    expect(compactions).toBe(4);
+    expect(supervisor.events.ofKind("coach_run")).toHaveLength(0);
+    expect(supervisor.events.ofKind("router_handoff")).toHaveLength(0);
+    const entries = readdirSync(paths.sessionsMainDir).filter(name => name.endsWith(".jsonl"))
+      .flatMap(name => readFileSync(join(paths.sessionsMainDir, name), "utf8").trim().split("\n").map(line => JSON.parse(line)));
+    const checkpoint = entries.filter(entry => entry.type === "compaction").at(-1);
+    expect(checkpoint).toMatchObject({ summary: expect.stringContaining(latest), details: { continuity: { total: 4 } } });
+    expect(checkpoint.details.continuity).not.toHaveProperty("depth");
+    expect(checkpoint.details.continuity).not.toHaveProperty("coverage");
+  });
+  it("runs the production scheduling chain after five daytime compressions, with no visible chat change", async () => {
+    const { supervisor, harness, advance } = await setup(2048);
+    supervisor.coachSettings.update({ quietStart: "22:00", quietEnd: "04:00" });
+    async function compact(n: number) {
+      const reply = "收到 " + n;
+      harness.setResponses([fauxAssistantMessage(reply), ctx => {
+        const input = JSON.parse(getMessageText(ctx.messages.findLast(m => m.role === "user")));
+        return fauxAssistantMessage(JSON.stringify({ sections: { focus: [{ text: "备份，不发布", refs: input.required.map((r: { ref: string }) => r.ref) }], requirements: [], state: [], decisions: [], open: [], lookup: [] } }));
+      }]);
+      await supervisor.main.send("备份，不发布：" + n);
+      await vi.waitFor(() => expect(!supervisor.main.isBusy() && supervisor.main.state().messages.at(-1)?.text === reply).toBe(true));
+      expect(await supervisor.main.reset()).toBe(true);
+    }
+    advance(9 * 3600000); // local noon
+    for (let n = 1; n <= 5; n++) {
+      await compact(n);
+      await supervisor.coach.tick();
+      expect(supervisor.events.ofKind("router_handoff")).toHaveLength(0);
+    }
+    expect(supervisor.events.latest("router_usage")?.data.compactions).toBe(5);
+    const chat = supervisor.main.state();
+    advance(10 * 3600000); // quiet start, memory is due
+    const order: string[] = [];
+    harness.setResponses([
+      () => { order.push("memory"); return fauxAssistantMessage("记忆整理完毕"); },
+      () => { order.push("handoff"); return fauxAssistantMessage(JSON.stringify({ document: "仅备份，不发布。" })); },
+    ]);
+    await supervisor.coach.tick();
+    expect(order).toEqual(["memory", "handoff"]);
+    expect(supervisor.events.latest("router_handoff")?.data.epoch).toBe(1);
+    expect(supervisor.main.state()).toMatchObject({ conversation: chat.conversation, messages: chat.messages, model: chat.model, thinkingLevel: chat.thinkingLevel });
+    // Five more successful compressions in the new Router must not buy another
+    // model call tonight, even if the user moves the configured opening earlier.
+    for (let n = 6; n <= 10; n++) await compact(n);
+    expect(supervisor.events.latest("router_usage")?.data.compactions).toBe(5);
+    const calls = harness.faux.state.callCount;
+    supervisor.coachSettings.update({ quietStart: "21:30" });
+    await supervisor.coach.tick();
+    expect(supervisor.events.ofKind("router_handoff")).toHaveLength(1);
+    expect(harness.faux.state.callCount).toBe(calls);
+  });
+
   it("persists validated settings", async () => {
     const { paths, supervisor } = await setup();
     expect(new CoachStore(paths.home).state().enabled).toBe(true);
@@ -55,6 +134,138 @@ describe("coach production sessions with offline provider", () => {
     supervisor.coachSettings.update({ model: { provider: "coach-test", model: "coach", thinkingLevel: "off" } });
     vi.spyOn(supervisor.main, "isBusy").mockReturnValue(true); await supervisor.coach.tick();
     expect(supervisor.events.ofKind("coach_run")).toHaveLength(0);
+  });
+  it("shares the local crossing-midnight window, not memory's overdue daytime exception", async () => {
+    const { supervisor, advance, now } = await setup();
+    const attempt = vi.spyOn(supervisor.main, "tryQuietHandoff").mockResolvedValue(true);
+    supervisor.coachSettings.update({ quietStart: "22:00", quietEnd: "02:00", ideasPerDay: 0 });
+    // Memory is overdue, but 03:00 is outside the handoff window.
+    advance(24 * 3600000); await supervisor.coach.tick();
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data).toMatchObject({ kind: "memory", result: "skipped" });
+    expect(attempt).not.toHaveBeenCalled();
+    supervisor.coachSettings.update({ enabled: false });
+    advance(19 * 3600000);
+    const opening = now + (24 + 19) * 3600000;
+    const busy = vi.spyOn(supervisor.main, "isBusy").mockReturnValue(true);
+    await supervisor.coach.tick();
+    expect(attempt).not.toHaveBeenCalled();
+    // Still busy when the half-open window ends at 02:00. Do not catch up at 02:01.
+    advance(4 * 3600000 + 60000); busy.mockReturnValue(false); await supervisor.coach.tick();
+    expect(attempt).not.toHaveBeenCalled();
+    advance(20 * 3600000 - 60000); busy.mockReturnValue(true); await supervisor.coach.tick();
+    busy.mockReturnValue(false); await supervisor.coach.tick();
+    const openingDay = new Date(opening + 24 * 3600000).setHours(0, 0, 0, 0);
+    expect(attempt.mock.calls.map(call => call[0])).toEqual([openingDay]);
+    advance(3 * 3600000); await supervisor.coach.tick();
+    expect(attempt.mock.lastCall?.[0]).toBe(openingDay); // 01:00, previous local calendar day
+    supervisor.coachSettings.update({ autoHandoff: false }); await supervisor.coach.tick();
+    expect(attempt).toHaveBeenCalledTimes(2);
+  });
+
+  it("serializes due memory and ideas ahead of handoff, including rollback and normal skips", async () => {
+    const { supervisor, harness, paths, advance } = await setup();
+    const attempt = vi.spyOn(supervisor.main, "tryQuietHandoff").mockResolvedValue(true);
+    supervisor.coachSettings.update({ ideasPerDay: 1 });
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    harness.setResponses([
+      async () => { entered.resolve(); await release.promise; return fauxAssistantMessage("整理完成"); },
+      fauxAssistantMessage(JSON.stringify({ ideas: [], recap: null })),
+    ]);
+    const busy = supervisor.coach.tick();
+    await entered.promise;
+    try {
+      expect(supervisor.coach.tick()).toBe(busy);
+      expect(attempt).not.toHaveBeenCalled();
+    } finally { release.resolve(); }
+    await busy;
+    expect(supervisor.events.ofKind("coach_run").map(e => [e.data.kind, e.data.result])).toEqual([["memory", "ok"], ["idea", "ok"]]);
+    expect(attempt).toHaveBeenCalledTimes(1);
+    advance(24 * 3600000);
+    supervisor.coachSettings.update({ ideasPerDay: 0 });
+    await supervisor.coach.tick();
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data.result).toBe("skipped");
+    expect(attempt).toHaveBeenCalledTimes(2);
+
+    harness.setResponses([fauxAssistantMessage("收到")]);
+    await supervisor.main.send("整理完再接手");
+    await vi.waitFor(() => expect(!supervisor.main.isBusy() && supervisor.main.canReceiveRelay()).toBe(true));
+    advance(23 * 3600000);
+    writeFileSync(join(paths.memoryDir, "USER.md"), "before\n");
+    harness.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: "USER.md", content: "temporary\n" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "fake failure" }),
+    ]);
+    attempt.mockImplementationOnce(async () => {
+      expect(readFileSync(join(paths.memoryDir, "USER.md"), "utf8")).toBe("before\n");
+      expect(supervisor.events.ofKind("coach_run").at(-1)?.data.result).toBe("failed");
+      return true;
+    });
+    await supervisor.coach.tick();
+    expect(attempt).toHaveBeenCalledTimes(3);
+    supervisor.coachSettings.update({ autoHandoff: false }); advance(24 * 3600000);
+    await supervisor.coach.tick();
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data.result).toBe("skipped");
+    expect(attempt).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not strand an eligible handoff when memory setup fails before the notebook was changed", async () => {
+    const { supervisor } = await setup();
+    vi.spyOn(supervisor.memory, "backup").mockImplementationOnce(() => { throw Error("offline backup fixture"); });
+    const restore = vi.spyOn(supervisor.memory, "restore");
+    const attempt = vi.spyOn(supervisor.main, "tryQuietHandoff").mockResolvedValue(true);
+    await supervisor.coach.tick();
+    expect(supervisor.events.ofKind("coach_run").at(-1)?.data).toMatchObject({ kind: "memory", result: "failed", error: expect.stringContaining("offline backup fixture") });
+    expect(restore).not.toHaveBeenCalled();
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it("prioritizes a user turn without waiting on a nonresponsive handoff provider", async () => {
+    const { supervisor, harness } = await setup();
+    supervisor.coachSettings.update({ enabled: false });
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let candidateValid = false;
+    vi.spyOn(supervisor.main, "tryQuietHandoff").mockImplementation(async (_window, current, signal) => {
+      const validAtStart = current(); entered.resolve(); await release.promise;
+      candidateValid = validAtStart && !signal?.aborted && current();
+      return candidateValid;
+    });
+    const background = supervisor.coach.tick();
+    await entered.promise;
+    try {
+      harness.setResponses([fauxAssistantMessage("优先处理新消息")]);
+      await supervisor.main.send("我临时改了主意");
+      await vi.waitFor(() => expect(supervisor.main.state().messages.some(line => line.text === "优先处理新消息")).toBe(true));
+    } finally { release.resolve(); }
+    await background;
+    expect(candidateValid).toBe(false);
+    expect(supervisor.events.ofKind("router_handoff")).toHaveLength(0);
+  });
+
+  it("invalidates pending candidates on window exit or saved policy change, not idea frequency", async () => {
+    const { supervisor, advance } = await setup();
+    supervisor.coachSettings.update({ enabled: false });
+    const windowDays: number[] = [];
+    async function guard(change: () => void, expectAbort: boolean) {
+      const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      let valid = true, aborted = false;
+      vi.spyOn(supervisor.main, "tryQuietHandoff").mockImplementationOnce(async (windowDay, current, signal) => {
+        windowDays.push(windowDay); expect(current()).toBe(true); entered.resolve(); await release.promise;
+        valid = current(); aborted = !!signal?.aborted; return false;
+      });
+      const pending = supervisor.coach.tick(); await entered.promise;
+      try { change(); } finally { release.resolve(); }
+      await pending;
+      expect(aborted).toBe(expectAbort);
+      return valid;
+    }
+    expect(await guard(() => supervisor.coachSettings.update({ ideasPerDay: 1 }), false)).toBe(true);
+    expect(await guard(() => {
+      supervisor.coachSettings.update({ autoHandoff: false });
+      supervisor.coachSettings.update({ autoHandoff: true });
+    }, true)).toBe(false);
+    expect(await guard(() => supervisor.coachSettings.update({ quietStart: "01:30", quietEnd: "07:00" }), true)).toBe(false);
+    expect(await guard(() => advance(4 * 3600000), false)).toBe(false); // 07:00, with delayed timer
+    expect(new Set(windowDays).size).toBe(1); // Editing the opening does not reset the durable nightly reservation.
   });
   it("writes memory in a disposable session and makes no task", async () => {
     const { supervisor, harness, paths } = await setup();
@@ -147,6 +358,7 @@ describe("coach production sessions with offline provider", () => {
     writeFileSync(join(paths.memoryDir, "USER.md"), "PERSISTED_MEMORY\n");
     const oldLine = supervisor.main.state().messages.find(line => line.role === "user")!;
     supervisor.events.append("chat_message", { n: 9000, role: "user", at: now - 25 * 60 * 60000, text: "OUTSIDE_24_HOURS" });
+    supervisor.events.append("chat_message", { n: 9001, role: "user", at: now - 20 * 60000, text: "NOT_ADMITTED_TO_MODEL", delivery: { status: "failed", notStarted: true } });
     await supervisor.main.newConversation();
     harness.setResponses([fauxAssistantMessage("new reply")]);
     await supervisor.main.send("CURRENT_CONVERSATION_ONLY");
@@ -165,6 +377,7 @@ describe("coach production sessions with offline provider", () => {
     expect(inputs[0]).toContain(oldLine.text);
     expect(inputs[0]).toContain("CURRENT_CONVERSATION_ONLY");
     expect(inputs[0]).not.toContain("OUTSIDE_24_HOURS");
+    expect(inputs[0]).not.toContain("NOT_ADMITTED_TO_MODEL");
     expect(inputs[1]).toContain("CURRENT_CONVERSATION_ONLY");
     expect(inputs[1]).not.toContain(oldLine.text);
     expect(inputs[1]).not.toContain("OUTSIDE_24_HOURS");

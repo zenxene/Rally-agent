@@ -10,6 +10,11 @@ import { defaultModel } from "../../../../src/shared/models.ts";
 import { DefaultResourceLoader } from "../../src/index.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
 
+const shell = process.platform === "win32" ? "powershell" : "bash";
+function nodeFixture(name: string, ...args: string[]): string {
+	const quote = (value: string) => "'" + value.replaceAll("'", shell === "powershell" ? "''" : "'\\''") + "'";
+	return (shell === "powershell" ? "& " : "") + [process.execPath, fileURLToPath(new URL("../fixtures/" + name, import.meta.url)), ...args].map(quote).join(" ");
+}
 const TEN_MINUTES = 600000;
 const complete = () => fauxAssistantMessage(fauxToolCall("task_report", { state: "ready", summary: "recovered" }), { stopReason: "toolUse" });
 describe("Rally inactivity watchdog with production sessions and faux provider", () => {
@@ -27,6 +32,18 @@ describe("Rally inactivity watchdog with production sessions and faux provider",
 		return { harness, paths, supervisor, clock, task, tick };
 	}
 	function hold(signal?: AbortSignal, respectAbort = true) { return new Promise<void>(resolve => { releaseAll.push(resolve); if (respectAbort) { if (signal?.aborted) resolve(); else signal?.addEventListener("abort", () => resolve(), { once: true }); } }); }
+	it("lets Pi settle a retryable error before deciding the worker failed", async () => {
+		const { harness, supervisor, task } = await setup();
+		let calls = 0;
+		const route: FauxResponseStep = (_ctx, _opt, _state, model) => {
+			if (model.id !== "worker") return fauxAssistantMessage("OK");
+			calls++;
+			return calls === 1 ? fauxAssistantMessage("", {stopReason:"error",errorMessage:"HTTP 503 Service Unavailable"}) : calls === 2 ? complete() : fauxAssistantMessage("done");
+		};
+		harness.setResponses(Array(12).fill(route)); supervisor.approve(task.id);
+		await vi.waitFor(() => expect(task.ended?.outcome).toBe("done"),{timeout:10000});
+		expect(task.runs).toHaveLength(1); expect(task.runs[0].stallRetries).toBeUndefined();
+	},15000);
 	it("retries after ten idle minutes in the same run, session and pinned model", async () => {
 		const { harness, paths, supervisor, task, tick } = await setup(); let calls = 0; let retryText = "";
 		const route: FauxResponseStep = async (context, options, _state, model) => {
@@ -67,11 +84,10 @@ describe("Rally inactivity watchdog with production sessions and faux provider",
 	});
 	it("suspends the clock while a real background job runs and restarts the interval on completion", async () => {
 		const { harness, supervisor, task, tick } = await setup(); let calls = 0; const gate = join(harness.tempDir, "job.json");
-		const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
-		const command = `& ${quote(process.execPath)} ${quote(fileURLToPath(new URL("../fixtures/rally-job.cjs", import.meta.url)))} ${quote(gate)}`;
+		const command = nodeFixture("rally-job.cjs", gate);
 		const route: FauxResponseStep = async (_context, options, _state, model) => {
 			if (model.id === "main") return fauxAssistantMessage("OK"); calls++;
-			if (calls === 1) return fauxAssistantMessage(fauxToolCall("powershell", { command }), { stopReason: "toolUse" });
+			if (calls === 1) return fauxAssistantMessage(fauxToolCall(shell, { command }), { stopReason: "toolUse" });
 			if (calls === 2) { await hold(options?.signal); return fauxAssistantMessage("aborted"); } return calls === 3 ? complete() : fauxAssistantMessage("done");
 		}; harness.setResponses(Array(20).fill(route)); supervisor.approve(task.id); await vi.waitFor(() => expect(calls).toBe(2), { timeout: 10000 });
 		tick(TEN_MINUTES * 6); expect(task.runs[0].stallRetries).toBeUndefined(); expect(supervisor.jobs.hasRunning(task.id)).toBe(true);
@@ -105,8 +121,7 @@ describe("Rally inactivity watchdog with production sessions and faux provider",
 	});
 	it("does not exempt a stalled worker just because it owns a running service", async () => {
 		const { harness, supervisor, task, tick } = await setup(); let calls = 0;
-		const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
-		const command = `& ${quote(process.execPath)} ${quote(fileURLToPath(new URL("../fixtures/rally-service.cjs", import.meta.url)))}`;
+		const command = nodeFixture("rally-service.cjs");
 		const route: FauxResponseStep = async (_context, options, _state, model) => {
 			if (model.id === "main") return fauxAssistantMessage("OK"); calls++;
 			if (calls === 1) return fauxAssistantMessage(fauxToolCall("service_start", { name: "watchdog preview", command }), { stopReason: "toolUse" });
@@ -116,15 +131,17 @@ describe("Rally inactivity watchdog with production sessions and faux provider",
 	}, 20000);
 	it("counts foreground shell output as activity but aborts a silent foreground command", async () => {
 		const { harness, supervisor, task, tick, clock } = await setup(2, 3600); let calls = 0; const gate = join(harness.tempDir, "foreground.json");
-		const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
-		const command = `& ${quote(process.execPath)} ${quote(fileURLToPath(new URL("../fixtures/rally-job.cjs", import.meta.url)))} ${quote(gate)}`;
+		const command = nodeFixture("rally-job.cjs", gate);
 		const route: FauxResponseStep = (_context, _options, _state, model) => {
 			if (model.id === "main") return fauxAssistantMessage("OK"); calls++;
-			return calls === 1 ? fauxAssistantMessage(fauxToolCall("powershell", { command }), { stopReason: "toolUse" }) : calls === 2 ? complete() : fauxAssistantMessage("done");
+			return calls === 1 ? fauxAssistantMessage(fauxToolCall(shell, { command }), { stopReason: "toolUse" }) : calls === 2 ? complete() : fauxAssistantMessage("done");
 		}; harness.setResponses(Array(10).fill(route)); supervisor.approve(task.id);
 		await vi.waitFor(() => expect(supervisor.jobs.output(task.id, "J-1").output).toContain("READY"), { timeout: 10000 }); expect(supervisor.jobs.hasBackground(task.id)).toBe(false);
 		clock.now = 500000; writeFileSync(`${gate}.pulse`, "active"); await vi.waitFor(() => expect(supervisor.jobs.output(task.id, "J-1").output).toContain("PULSE active"));
-		tick(100000); expect(task.runs[0].stallRetries).toBeUndefined(); tick(500000); await vi.waitFor(() => expect(task.ended?.outcome).toBe("done"), { timeout: 5000 });
-		expect(task.jobs?.[0]).toMatchObject({ status: "killed", reason: "cancelled" }); expect(task.runs[0].stallRetries).toBe(1);
+		tick(100000); expect(task.runs[0].endReason).toBeUndefined(); tick(500000);
+		await vi.waitFor(() => expect(task.jobs?.[0]).toMatchObject({ status: "killed", reason: "cancelled" }), {timeout: 5000});
+		expect(task.runs[0].endReason).toBe("interrupted"); expect(task.ended).toBeUndefined();
+		expect(task.runs[0].stallRetries).toBeUndefined(); expect(calls).toBe(1);
+		expect(task.runs[0].lastReport?.summary).toContain("核实");
 	}, 20000);
 });

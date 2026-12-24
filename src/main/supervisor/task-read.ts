@@ -9,7 +9,7 @@ export const TaskReadSchema = Type.Object({
 	taskId: Type.Optional(Type.String()),
 	view: Type.Optional(Type.Union([
 		Type.Literal("board"), Type.Literal("card"), Type.Literal("report"), Type.Literal("runs"), Type.Literal("files"), Type.Literal("timeline"),
-		Type.Literal("jobs"), Type.Literal("services"), Type.Literal("inputs"), Type.Literal("context"), Type.Literal("requirements"), Type.Literal("questions"), Type.Literal("gates"),
+		Type.Literal("jobs"), Type.Literal("services"), Type.Literal("operations"), Type.Literal("inputs"), Type.Literal("context"), Type.Literal("requirements"), Type.Literal("questions"), Type.Literal("gates"),
 	])),
 	offset: Type.Optional(Type.Integer({ minimum: 0 })),
 	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
@@ -96,13 +96,21 @@ function readTaskView(store: TaskStore, task: Task, params: TaskReadParams): Rec
 			const { items, ...paging } = page([...(task.services ?? [])].reverse(), params);
 			return { services: items, ...paging };
 		}
+		case "operations": {
+			const unresolved = new Set(store.operations.unresolved(task).map(operation => operation.runId + ":" + operation.id));
+			const records = store.operations.list(task.id).filter(operation => operation.signature).reverse();
+			const { items, ...paging } = page(records, params);
+			return { operations: items.map(({ id, tool, runId, state, jobId }) => ({
+				id, tool, runId, state, jobId, reconcileOnly: unresolved.has(runId + ":" + id),
+			})), ...paging, note: "Host invocation status is not external delivery, authorization, or rollback. Verify unresolved effects before acting." };
+		}
 		case "timeline": {
 			// Tool inputs are bounded summaries; outputs and full worker messages are excluded.
-			const { items, ...paging } = page(store.timeline(task.id).reverse().map(({ output: _output, ...call }) => call), params);
-			return { timeline: items, ...paging };
+			const { items, ...paging } = store.toolPage(task.id, params.offset ?? 0, params.limit ?? 20);
+			return { timeline: items.map(({output: _output, evidence: _evidence, ...call}) => call), ...paging };
 		}
 		case "files": {
-			const { items, ...paging } = page(store.access(task.id), params);
+			const { items, ...paging } = store.accessPage(task.id, params.offset ?? 0, params.limit ?? 20);
 			const { items: changedFiles, ...changedFilesPaging } = page(task.changedFiles ?? [], params);
 			return { accesses: items, changedFiles, changedFilesPaging, outputDir: task.outputDir,
 				coverage: { writes: "successful write/edit only", reads: "successful read/grep/find/ls only", git: "attempted repository command scope; not exact changed files", shell: "unknown", network: "fetch_page/http_request/world_location/world_weather explicit hosts, methods and redirect hops; git resolved remote hosts and github repository hosts; attempts, not confirmed traffic; gh discovery, proxy traffic, MCP and arbitrary shell effects not tracked", deletes: "successful file_delete entries only", jobs: "background shell job IDs; process effects unknown", services: "registered service IDs; process effects unknown", history: "legacy accesses not backfilled" }, ...paging };

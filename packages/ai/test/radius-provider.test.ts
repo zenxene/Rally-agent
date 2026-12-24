@@ -39,9 +39,9 @@ describe("Radius provider catalogs", () => {
 	it("ships a static public catalog for the default gateway", () => {
 		const provider = radiusProvider();
 		expect(provider.getModels().length).toBeGreaterThan(0);
-		expect(provider.getModels()).toContainEqual(
-			expect.objectContaining({ id: "balanced", provider: "radius", api: "pi-messages" }),
-		);
+		for (const model of provider.getModels()) {
+			expect(model).toMatchObject({ provider: "radius", api: "pi-messages" });
+		}
 	});
 
 	it("does not apply the public Radius catalog to custom gateways", () => {

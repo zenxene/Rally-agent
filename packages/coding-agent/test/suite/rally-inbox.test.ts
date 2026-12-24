@@ -1,10 +1,11 @@
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { fauxAssistantMessage, type TranscriptContext } from "@rally/ai";
+import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@rally/ai";
 import { DefaultResourceLoader } from "../../src/index.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureRallyDirs, resolveRallyPaths } from "../../../../src/main/paths.ts";
+import { ImReplyNotSent } from "../../../../src/main/im-reply.ts";
 import { Supervisor } from "../../../../src/main/supervisor/index.ts";
 import { ChatRequests } from "../../../../src/main/cloud/requests.ts";
 import { INACTIVITY_TIMEOUT } from "../../../../src/main/supervisor/inactivity.ts";
@@ -14,6 +15,7 @@ import { createHarness, getMessageText } from "./harness.ts";
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 }, 30000);
@@ -112,7 +114,7 @@ describe("durable user inbox (offline production sessions)", () => {
 		expect(users(restored)[0].attachments?.[0].id).toBe(resource.id);
 	});
 
-	it("keeps interrupted work visible without rerunning it on restart, then honors an explicit retry", async () => {
+	it("keeps interrupted work visible on restart and permits skipping without rerunning it", async () => {
 		const { supervisor, harness, open } = await fixture();
 		const entered = barrier();
 		harness.setResponses([async (_context, options) => {
@@ -123,12 +125,15 @@ describe("durable user inbox (offline production sessions)", () => {
 		await supervisor.main.send("later message");
 		const id = users(supervisor)[0].id;
 		await supervisor.dispose();
-		harness.setResponses([context => { expect(current(context)).toContain("<rally-retry>"); expect(current(context)).toContain(id); return fauxAssistantMessage("recovered"); }, fauxAssistantMessage("later reply")]);
+		harness.setResponses([context => { expect(current(context)).toContain("later message"); return fauxAssistantMessage("later reply"); }]);
 		const restored = await open();
-		expect(users(restored).map(line => line.delivery?.status)).toEqual(["failed", "queued"]);
+		expect(users(restored).map(line => line.delivery?.status)).toEqual(["interrupted", "queued"]);
 		expect(restored.main.state().inboxPaused).toBe(true);
-		await restored.main.updateInbox({ action: "retry", id });
-		await done(restored, 2);
+		await expect(restored.main.updateInbox({ action: "retry", id })).rejects.toThrow("不会重跑");
+		await restored.main.updateInbox({ action: "cancel", id });
+		await restored.main.updateInbox({ action: "resume" });
+		await done(restored, 1);
+		expect(users(restored).map(line => line.delivery?.status)).toEqual(["cancelled", "done"]);
 	});
 
 	it("stop pauses subsequent messages until explicit resume, without discarding queued input", async () => {
@@ -140,9 +145,85 @@ describe("durable user inbox (offline production sessions)", () => {
 		}, fauxAssistantMessage("second done")]);
 		await supervisor.main.send("first"); await entered.promise; await supervisor.main.send("second");
 		await supervisor.main.abort();
-		await vi.waitFor(() => expect(users(supervisor)[0].delivery?.status).toBe("failed"));
+		await vi.waitFor(() => expect(users(supervisor)[0].delivery?.status).toBe("interrupted"));
 		expect(users(supervisor)[1].delivery?.status).toBe("queued");
 		await supervisor.main.updateInbox({ action: "resume" }); await done(supervisor, 1);
+	});
+
+	it("does not permit retry after a transport failure whose outcome is unknown", async () => {
+		const { supervisor, harness, open } = await fixture();
+		vi.spyOn(supervisor.qqBot, "canReply").mockReturnValue(true);
+		const send = vi.spyOn(supervisor.qqBot, "reply").mockRejectedValue(Error("timeout after accepting request"));
+		harness.setResponses([fauxAssistantMessage("do not duplicate")]);
+		await supervisor.main.receiveFromIm("original", qq);
+		await vi.waitFor(() => expect(users(supervisor)[0].delivery?.reply?.status).toBe("unknown"));
+		await expect(supervisor.main.updateInbox({ action: "retry", id: users(supervisor)[0].id })).rejects.toThrow("核对");
+		expect(send).toHaveBeenCalledTimes(1);
+		await supervisor.dispose();
+		const restored = await open();
+		vi.spyOn(restored.qqBot, "canReply").mockReturnValue(true);
+		const replay = vi.spyOn(restored.qqBot, "reply").mockResolvedValue();
+		restored.main.available();
+		await expect(restored.main.updateInbox({ action: "retry", id: users(restored)[0].id })).rejects.toThrow("核对");
+		expect(replay).not.toHaveBeenCalled();
+		expect(users(restored)[0].delivery).toMatchObject({status:"done", reply:{status:"unknown", text:"do not duplicate"}});
+	});
+
+	it("ignores a late wake failure after the periodic queue admitted the same message", async () => {
+		const { supervisor, harness } = await fixture();
+		const entered = barrier(), release = barrier();
+		vi.spyOn(supervisor.inactivity, "userMessage").mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+			throw Error("late hook failure");
+		});
+		harness.setResponses([fauxAssistantMessage("exactly one answer")]);
+		const request = supervisor.main.receiveFromIm("admitted by timer", qq);
+		await entered.promise;
+		supervisor.main.available();
+		await done(supervisor, 1);
+		release.resolve();
+		await request;
+		expect(users(supervisor)[0].delivery).toMatchObject({status: "done", reply: {status: "pending"}});
+		await expect(supervisor.main.updateInbox({ action: "retry", id: users(supervisor)[0].id })).rejects.toThrow("确认未开始");
+	});
+
+	it("keeps an explicitly cancelled pending reply cancelled across restart", async () => {
+		const { supervisor, harness, open } = await fixture();
+		harness.setResponses([fauxAssistantMessage("saved locally, never sent")]);
+		await supervisor.main.receiveFromIm("cancel reply", feishu);
+		await done(supervisor, 1);
+		const id = users(supervisor)[0].id;
+		await supervisor.main.updateInbox({ action: "cancel", id });
+		await supervisor.dispose();
+		harness.setResponses([]);
+		const restored = await open();
+		vi.spyOn(restored.feishu, "canReply").mockReturnValue(true);
+		const send = vi.spyOn(restored.feishu, "reply").mockResolvedValue();
+		restored.main.available();
+		await expect(restored.main.updateInbox({ action: "retry", id })).rejects.toThrow();
+		expect(users(restored)[0].delivery).toMatchObject({status:"done", reply:{status:"cancelled", text:"saved locally, never sent"}});
+		expect(send).not.toHaveBeenCalled();
+		expect(restored.main.state().messages.filter(line => line.role === "assistant")).toHaveLength(1);
+	});
+
+	it("bounds a hanging connector call, without retrying a send that may still complete", async () => {
+		const { supervisor, harness } = await fixture();
+		harness.setResponses([fauxAssistantMessage("may be delivered")]);
+		await supervisor.main.receiveFromIm("hanging connector", qq);
+		await done(supervisor, 1);
+		vi.useFakeTimers({toFake: ["setTimeout", "clearTimeout"]});
+		vi.spyOn(supervisor.qqBot, "canReply").mockReturnValue(true);
+		const pending = barrier();
+		const send = vi.spyOn(supervisor.qqBot, "reply").mockReturnValue(pending.promise);
+		supervisor.main.available();
+		expect(users(supervisor)[0].delivery?.reply?.status).toBe("sending");
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(users(supervisor)[0].delivery?.reply?.status).toBe("unknown");
+		pending.resolve();
+		await Promise.resolve();
+		await expect(supervisor.main.updateInbox({ action: "retry", id: users(supervisor)[0].id })).rejects.toThrow("核对");
+		expect(send).toHaveBeenCalledTimes(1);
 	});
 
 	it("retains IM replies offline across restart and retries delivery without a second model call", async () => {
@@ -154,15 +235,53 @@ describe("durable user inbox (offline production sessions)", () => {
 		harness.setResponses([]);
 		const restored = await open();
 		vi.spyOn(restored.qqBot, "canReply").mockReturnValue(true);
-		const reply = vi.spyOn(restored.qqBot, "reply").mockRejectedValueOnce(Error("offline failure")).mockResolvedValue();
+		const reply = vi.spyOn(restored.qqBot, "reply").mockRejectedValueOnce(new ImReplyNotSent("connection lost before sending")).mockResolvedValue();
 		restored.main.available();
 		await vi.waitFor(() => expect(users(restored)[0].delivery?.reply?.status).toBe("failed"));
 		await restored.main.updateInbox({ action: "retry", id: users(restored)[0].id });
 		await vi.waitFor(() => expect(users(restored)[0].delivery?.reply?.status).toBe("sent"));
 		expect(reply).toHaveBeenCalledTimes(2);
+		expect(reply.mock.calls).toEqual([[qq, "saved reply"], [qq, "saved reply"]]);
 		expect(restored.main.state().messages.filter(line => line.role === "assistant")).toHaveLength(1);
 		await restored.main.receiveFromIm("duplicate", qq);
 		expect(users(restored)).toHaveLength(1);
+	});
+
+	it("keeps relay facts pending when the final provider packet is rejected and acknowledges a later successful tool-use round only once", async () => {
+		const { supervisor, harness, paths } = await fixture();
+		const local = join(paths.mainCwd, "read-only-relay-fixture.txt");
+		writeFileSync(local, "read-only fixture");
+		let attempted = 0;
+		harness.setResponses([
+			async (context, options, _state, model) => {
+				attempted++;
+				expect(JSON.stringify(context.messages)).toContain("RELAY_BUDGET_FIXTURE");
+				// Synthetic adapter payload: early message projection fits; late final budget rejects.
+				if (!options?.onPayload) throw Error("fixture did not reach final packet validation");
+				await options.onPayload({ input: "x".repeat(model.contextWindow * 5) }, model);
+				return fauxAssistantMessage("not expected");
+			},
+		]);
+		supervisor.relay.idea(id => `<rally-idea relayId="${id}">RELAY_BUDGET_FIXTURE</rally-idea>`);
+		const id = supervisor.events.ofKind("relay_enqueued").at(-1)!.data.relayId;
+		await vi.waitFor(() => expect(supervisor.events.ofKind("relay_failed").some(e => e.data.userTurnOnly === true)).toBe(true), { timeout: 6500 });
+		expect(supervisor.events.ofKind("relay_delivered").find(e => e.data.relayId === id)).toBeUndefined();
+		expect(supervisor.main.state().messages.some(m => m.text.includes("CONTEXT_BUDGET_EXCEEDED"))).toBe(true);
+		expect(attempted).toBe(1);
+		harness.setResponses([
+			context => {
+				expect(JSON.stringify(context.messages)).toContain("RELAY_BUDGET_FIXTURE");
+				return fauxAssistantMessage(fauxToolCall("read", { path: local }), { stopReason: "toolUse" });
+			},
+			() => {
+				expect(supervisor.events.ofKind("relay_delivered").filter(e => e.data.relayId === id)).toHaveLength(1);
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "permanent followup failure" });
+			},
+		]);
+		await supervisor.main.send("Read pending facts.");
+		await vi.waitFor(() => expect(users(supervisor)[0]?.delivery?.status).toBe("interrupted"));
+		expect(supervisor.events.ofKind("relay_delivered").filter(e => e.data.relayId === id)).toHaveLength(1);
+		expect(supervisor.events.ofKind("relay_failed").filter(e => (e.data.relayIds as string[]).includes(String(id)))).toHaveLength(1);
 	});
 
 	it("keeps the queue behind the 72-hour guard, and resumes only after new speech", async () => {
@@ -203,7 +322,7 @@ describe("durable user inbox (offline production sessions)", () => {
 		}, () => { attempts++; return fauxAssistantMessage("later done"); }]);
 		await supervisor.main.send("will fail"); await entered.promise;
 		await supervisor.main.send("later"); release.resolve();
-		await vi.waitFor(() => expect(users(supervisor)[0].delivery?.status).toBe("failed"));
+		await vi.waitFor(() => expect(users(supervisor)[0].delivery?.status).toBe("interrupted"));
 		expect(users(supervisor)[0].delivery?.error).toContain("fixture provider unavailable");
 		expect(supervisor.main.state().inboxPaused).toBe(true);
 		supervisor.main.available();

@@ -155,6 +155,47 @@ describe("Rally durable relay (no provider calls)", () => {
 		expect(events.ofKind("relay_delivered")).toHaveLength(0);
 	});
 
+	it("stops automatic retries across restart but retains unacknowledged facts for the next user turn", async () => {
+		const { paths, relay, task, transport } = await setup();
+		const id = relay.enqueue({ kind: "worker_report", task, state: "ready", summary: "保留这份报告" });
+		transport.sendRelay.mockRejectedValue(new Error("temporary fixture failure"));
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(transport.sendRelay).toHaveBeenCalledTimes(3);
+		relay.dispose();
+		const log = new EventLog(paths.eventsFile);
+		const recovered = new Relay(transport, log, new TaskStore(log, paths.workspaceDir, () => {})); relays.push(recovered);
+		recovered.start();
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(transport.sendRelay).toHaveBeenCalledTimes(3);
+		expect(log.ofKind("relay_delivered")).toHaveLength(0);
+
+		transport.sendRelay.mockResolvedValue(undefined);
+		await recovered.prepareUserTurn();
+		expect(transport.sendRelay).toHaveBeenLastCalledWith([{ id, text: expect.stringContaining("保留这份报告") }], "nextTurn");
+		recovered.consumed([id]);
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(transport.sendRelay).toHaveBeenCalledTimes(4);
+	});
+
+	it("does not start a second retry loop after the model turn fails without acknowledging a relay", async () => {
+		const { paths, relay, task, transport, events } = await setup();
+		const id = relay.enqueue({ kind: "worker_report", task, state: "ready", summary: "未被模型确认的事实" });
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(transport.sendRelay).toHaveBeenCalledTimes(1);
+		relay.settled(false, [id, id]);
+		expect(events.ofKind("relay_failed").at(-1)?.data).toMatchObject({ relayIds: [id], userTurnOnly: true });
+		relay.dispose();
+		const log = new EventLog(paths.eventsFile);
+		const recovered = new Relay(transport, log, new TaskStore(log, paths.workspaceDir, () => {})); relays.push(recovered);
+		recovered.start();
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(transport.sendRelay).toHaveBeenCalledTimes(1);
+		await recovered.prepareUserTurn();
+		expect(transport.sendRelay).toHaveBeenLastCalledWith([{ id, text: expect.stringContaining("未被模型确认的事实") }], "nextTurn");
+		recovered.consumed([id]);
+		expect(log.ofKind("relay_delivered")).toHaveLength(1);
+	});
+
 	it("keeps events appendable after a torn final line and does not publish failed disk writes", async () => {
 		const { paths, events } = await setup();
 		appendFileSync(paths.eventsFile, '{"seq":999,"kind":"relay_enqueued"', "utf8");

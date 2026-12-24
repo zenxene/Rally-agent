@@ -8,100 +8,35 @@ import { AgentBrowserCard } from "./AgentBrowser";
 import { useAgentBrowsers } from "../agent-browser";
 import { useCredentials } from "../credentials";
 import { Critter } from "./brand";
-import { IM_SOURCE_LABELS, type ImSource } from "../../../shared/connections";
-import type { ChatHeaderState, ChatDelivery } from "../../../shared/ipc";
+import { IM_SOURCE_LABELS } from "../../../shared/connections";
+import type { ChatHeaderState, ConversationSummary } from "../../../shared/ipc";
 import type { NotificationTarget } from "../../../shared/notifications";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Settings, Search, ArrowUp, Paperclip, ListRestart, PanelRightOpen, SquarePen, ChevronRight, Square, Pause, Undo2, RotateCw, AtSign } from "lucide-react";
+import { Settings, Search, ArrowUp, Paperclip, ListRestart, PanelRightOpen, SquarePen, Square, Pause, AtSign, Newspaper, X } from "lucide-react";
 import type { ChatMsg, Task } from "../data";
 import type { TaskQuestionView } from "../../../shared/task";
 import { useApp } from "../store";
+import { setComposerQuote, useComposerQuote } from "../composer-quote";
 import { cn } from "../utils/cn";
 import { Button, RoundButton, IconButton, useClickOutside } from "./ui";
 import { RichText } from "./RichText";
 import { GateCard } from "./GateCard";
 import { QuestionCard } from "./QuestionCard";
 import { StatusBadge } from "./status";
-import { conversationItems } from "../conversation";
-import type { ResourceRef } from "../../../shared/resources";
+import { conversationItems, type ConversationItem } from "../conversation";
+import type { HistoryGap } from "../chat";
 import { useAttachments } from "../attachments";
 import { AttachmentCards, PendingThumbnail, fileSize } from "./Attachments";
-import { TaskMentionPicker, TaskMentionTag, type TaskMention, type MentionQuery, mentionAt, splitTaskMentions, withTaskMentions } from "./TaskMentions";
-
-function UserBubble({ text, source, attachments, tasks }: { text: string; source?: ImSource; attachments?: ResourceRef[]; tasks: Task[] }) {
-  const [expanded, setExpanded] = useState(false);
-  const { openTask } = useApp();
-  const { body, ids } = splitTaskMentions(text);
-  const long = body.length > 160 || body.split("\n").length > 5;
-  return (
-    <div className="flex justify-end">
-      <div className="bubble-user max-w-[82%] rounded-[24px] rounded-br-[6px] px-4 py-2.5 text-[14px] leading-[1.6]">
-        {source && <div className="mb-1 text-[11px] font-medium text-md-on-primary-container/72">来自{IM_SOURCE_LABELS[source.platform]}</div>}
-        <AttachmentCards items={attachments} />
-        <div
-          className={cn("relative overflow-hidden", long && !expanded && "max-h-[7.6em]")}
-          style={long && !expanded ? { maskImage: "linear-gradient(to bottom, black 60%, transparent)", WebkitMaskImage: "linear-gradient(to bottom, black 60%, transparent)" } : undefined}
-        >
-          {body && <RichText text={body} />}
-        </div>
-        {!!ids.length && <div className="flex flex-wrap gap-1.5 py-1">{ids.map((id, index) => {
-          const task = tasks.find(task => task.id.toUpperCase() === id);
-          return <TaskMentionTag key={`${id}-${index}`} task={task ?? { id, title: id }} onOpen={task ? () => openTask(task.id) : undefined} />;
-        })}</div>}
-        {long && (
-          <ActionButton onClick={() => setExpanded((v) => !v)} className="mt-1.5 rounded-full px-2 py-0.5 text-[12.5px] font-medium text-md-on-primary-container/80 hover:text-md-on-primary-container">
-            {expanded ? "收起" : "展示更多"}
-          </ActionButton>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function taskSourceLabel(task: Task): string {
-  const labels = new Set(task.quotes?.flatMap(quote => quote.source ? [IM_SOURCE_LABELS[quote.source.platform]] : []));
-  return labels.size ? ` · 来自${[...labels].join("、")}` : "";
-}
-
-function DeliveryStatus({ id, delivery, act }: { id: string; delivery?: ChatDelivery; act: (operation: Promise<unknown>) => void }) {
-  if (!delivery) return null;
-  const replyFailed = delivery.status === "done" && delivery.reply?.status === "failed";
-  const canWithdraw = delivery.status === "queued" || delivery.status === "failed";
-  const canRetry = delivery.status === "failed" || replyFailed;
-  const canCancelReply = delivery.status === "done" && (delivery.reply?.status === "pending" || replyFailed);
-  if (!canWithdraw && !canRetry && !canCancelReply) return null;
-  return <div className="mt-1 flex items-center justify-end gap-0.5">
-    {(canWithdraw || canCancelReply) && <IconButton aria-label={canWithdraw ? "撤回" : "取消回传"} onClick={() => act(window.rally.chat.inbox({ action: "cancel", id }))}><Undo2 size={14} /></IconButton>}
-    {canRetry && <IconButton aria-label={replyFailed ? "重发回复" : "重试"} onClick={() => act(window.rally.chat.inbox({ action: "retry", id }))}><RotateCw size={14} /></IconButton>}
-  </div>;
-}
-
-function TaskCard({ task }: { task: Task }) {
-  const { openTask } = useApp();
-  return (
-    <ActionButton
-      onClick={() => openTask(task.id)}
-      initial={false} animate={{ borderRadius: 18, scale: 1, y: 0 }} whileHover={{ scale: 1.02, y: -1.5, borderRadius: 24 }} whileTap={{ scale: 0.95, borderRadius: 12 }} transition={SPRING_JELLY}
-      className="group mt-2.5 flex w-full max-w-[420px] items-center gap-3 bg-md-surface-high/92 px-3.5 py-2.5 text-left transition-colors hover:bg-md-surface-highest"
-    >
-      <Critter seed={task.id} size={36} />
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[13px] font-semibold text-md-on-surface">{task.title}</div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-md-on-surface-variant">
-          <span className="shrink-0 whitespace-nowrap font-mono font-semibold">{task.id.toUpperCase()}{taskSourceLabel(task)}</span>
-          <span className="shrink-0">·</span>
-          <span className="truncate">{task.summary}</span>
-        </div>
-      </div>
-      <StatusBadge status={task.status} />
-      <ChevronRight size={14} className="shrink-0 text-faint transition-transform duration-200 group-hover:translate-x-0.5" />
-    </ActionButton>
-  );
-}
-
+import { TaskMentionPicker, TaskMentionTag, type TaskMention, type MentionQuery, mentionAt, withTaskMentions } from "./TaskMentions";
+import { UserBubble, TaskCard, taskSourceLabel, DeliveryStatus } from "./ChatMessageCards";
+import { ConversationSwitcher } from "./ConversationSwitcher";
 
 export function ChatPanel({
 	onShowHistory,
+	onLoadOlder,
+	onClearOlder,
+	historyGap,
+	pinnedIds,
 	historyBefore,
 	header,
 	conversationId,
@@ -116,11 +51,17 @@ export function ChatPanel({
 	onStop,
 	onNewChat,
 	onCompactChat,
+	onListConversations,
+	onSwitchConversation,
 	rightOpen,
 	onToggleRight,
 	inject,
 }: {
 	onShowHistory?: () => void;
+	onLoadOlder?: () => Promise<void>;
+	onClearOlder?: () => void;
+	historyGap?: HistoryGap;
+	pinnedIds?: ReadonlySet<string>;
 	historyBefore?: number;
 	header: ChatHeaderState;
 	conversationId?: string;
@@ -135,6 +76,8 @@ export function ChatPanel({
 	onStop: () => void;
 	onNewChat: () => void;
 	onCompactChat: () => void;
+	onListConversations?: () => Promise<ConversationSummary[]>;
+	onSwitchConversation?: (id: string) => Promise<void>;
 	rightOpen: boolean;
 	onToggleRight: () => void;
 	inject?: { task: TaskMention; n: number };
@@ -143,10 +86,12 @@ export function ChatPanel({
 	const [actionError, setActionError] = useState<string | null>(null);
 	const action = (operation: Promise<unknown>) => { setActionError(null); void operation.catch((error: unknown) => setActionError(error instanceof Error ? error.message : String(error))); };
 	const [draft, setDraft] = useState("");
+	const quote = useComposerQuote();
 	const attachments = useAttachments(conversationId);
 	const fileInput = useRef<HTMLInputElement>(null);
 	const [sendPending, setSendPending] = useState(false);
   const [resumePending, setResumePending] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
 	const scroller = useRef<HTMLDivElement>(null);
   const chatBody = useRef<HTMLDivElement>(null);
   const chatHeader = useRef<HTMLDivElement>(null);
@@ -161,12 +106,34 @@ export function ChatPanel({
     return () => observer.disconnect();
   }, []);
 	const followTail = useRef(true);
+	const archiveAnchor = useRef<{id:string;top:number} | undefined>(undefined);
+	useLayoutEffect(() => {
+		const anchor = archiveAnchor.current;
+		const scroll = scroller.current;
+		if (!anchor || !scroll) return;
+		archiveAnchor.current = undefined;
+		const line = [...scroll.querySelectorAll<HTMLElement>("[data-chat-line]")].find(node => node.dataset.chatLine === anchor.id);
+		if (line) scroll.scrollTop += line.getBoundingClientRect().top - anchor.top;
+	}, [messages]);
 	const focusedNotice = useRef<number | undefined>(undefined);
 	const ta = useRef<HTMLTextAreaElement>(null);
+	// 引用 pill 塞进来之后把焦点放到输入框，用户可以立刻补自己的问题。
+	useEffect(() => {
+		if (quote) ta.current?.focus();
+	}, [quote?.id]);
 	const visibleMessages = messages.filter((message) => message.attachments?.length || message.text.trim() || message.blocks?.some(block => block.type === "text" && block.text.trim()) || message.taskRef);
 	const credentials = useCredentials();
 	const browsers = useAgentBrowsers();
-	const conversation = conversationItems(visibleMessages, questions, tasks, historyBefore, credentials.state.requests, browsers);
+	// Separate pinned outliers and disconnected pages before grouping assistant replies.
+	const pinned = visibleMessages.filter(line => pinnedIds?.has(line.id));
+	const timeline = visibleMessages.filter(line => !pinnedIds?.has(line.id));
+	const archived = historyGap ? timeline.filter(line => historyGap.archiveIds.has(line.id)) : [];
+	const recent = historyGap ? timeline.filter(line => !historyGap.archiveIds.has(line.id)) : timeline;
+	const conversation: (ConversationItem | { role: "history-marker"; id: "pins" | "timeline" | "gap" })[] = [
+		...(pinned.length ? [{ role: "history-marker", id: "pins" } as const, ...pinned, { role: "history-marker", id: "timeline" } as const] : []),
+		...(historyGap ? [...conversationItems(archived), { role: "history-marker", id: "gap" } as const] : []),
+		...conversationItems(recent, questions, tasks, historyBefore, credentials.state.requests, browsers),
+	];
 	const latestGateId = conversation.findLast(item => item.role === "gate")?.id;
 	const queuedCount = messages.filter(message => message.delivery?.status === "queued").length;
 
@@ -262,23 +229,26 @@ export function ChatPanel({
   }, [draft]);
 
   const sending = useRef(false);
+  // 引用 pill 的正文进消息体，用户自己写的那句跟在后面；发送成功后清掉 pill。
+  const withQuote = (text: string) => (quote ? `${quote.text}${text.trim() ? `\n\n${text}` : ""}` : text);
   const send = async () => {
-    if ((!draft.trim() && !mentions.length && !attachments.items.length) || !attachments.ready || sending.current) return;
+    if ((!draft.trim() && !mentions.length && !attachments.items.length && !quote) || !attachments.ready || sending.current) return;
     setPicker(null);
     followTail.current = true;
     sending.current=true; setSendPending(true);
     const submitted = attachments.items;
     try {
-      await onSend(withTaskMentions(draft, mentions), submitted.map(item => item.resource!.id));
+      await onSend(withQuote(withTaskMentions(draft, mentions)), submitted.map(item => item.resource!.id));
       setDraft(current => current === draft ? "" : current);
       setMentions(current => current.filter(mention => !mentions.includes(mention)));
       for (const item of submitted) attachments.remove(item.id);
+      setComposerQuote(null);
       setActionError(null);
     } catch (e) { setActionError(String(e)); }
     finally { sending.current = false; setSendPending(false); }
   };
 
-  const canSend = attachments.ready && Boolean(draft.trim() || mentions.length || attachments.items.length);
+  const canSend = attachments.ready && Boolean(draft.trim() || mentions.length || attachments.items.length || quote);
   const canResumeQueue = !busy && !canSend && Boolean(inboxPaused) && queuedCount > 0;
   const composerTitle = canResumeQueue ? `继续队列（${queuedCount} 条待处理）` : busy && !canSend ? "停止回复并暂停队列" : busy ? "加入消息队列" : "发送消息";
   async function resumeQueue() {
@@ -290,12 +260,20 @@ export function ChatPanel({
     finally { setResumePending(false); }
   }
 
+  function pageHistory(load: () => Promise<void>, anchor?: HTMLElement | null) {
+    if (anchor?.dataset.chatLine) archiveAnchor.current = { id: anchor.dataset.chatLine, top: anchor.getBoundingClientRect().top };
+    followTail.current = false;
+    setHistoryLoading(true);
+    action(load().catch(error => { archiveAnchor.current = undefined; throw error; }).finally(() => setHistoryLoading(false)));
+  }
+
   return (
     <div className="md3-chat-stage relative flex h-full min-w-0 flex-col" onDragOver={event => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }} onDrop={event => { if (event.dataTransfer.files.length) { event.preventDefault(); if (!sendPending) attachments.add(Array.from(event.dataTransfer.files)); } }}>
       <div ref={chatBody} className="chat-body relative flex min-h-0 flex-1 flex-col">
       <div ref={chatHeader} className="chat-header-overlay">
       <div className="chat-mobile-header drag relative z-10 grid h-16 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-3">
         <div className="chat-session-actions no-drag flex items-center gap-1.5 justify-self-start">
+          <ConversationSwitcher busy={busy} onList={onListConversations} onSwitch={onSwitchConversation} onNewChat={onNewChat} />
           {header.showNewConversation && <RoundButton size={34} title="新建会话 (Ctrl+N)" onClick={onNewChat}><SquarePen size={15} strokeWidth={1.85} /></RoundButton>}
           {header.showCompact && <RoundButton size={34} title="整理上下文 (Ctrl+Shift+N)" onClick={onCompactChat}><ListRestart size={15} strokeWidth={1.85} /></RoundButton>}
         </div>
@@ -316,6 +294,20 @@ export function ChatPanel({
         followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
       }} className="chat-scroll no-scrollbar relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
         <div className="chat-message-content mx-auto flex min-w-0 max-w-[760px] flex-col gap-4 px-4 pb-6">
+          {(onLoadOlder || onClearOlder) && <div className="flex items-center justify-center gap-2" data-history-controls>
+            {onLoadOlder && <ActionButton
+              disabled={historyLoading}
+              className="rounded-full px-3 py-1 text-xs text-muted hover:text-fg"
+              onClick={() => pageHistory(onLoadOlder, [...(scroller.current?.querySelectorAll<HTMLElement>("[data-chat-line]") ?? [])]
+                .find(node => !pinnedIds?.has(node.dataset.chatLine!)))}>
+              {historyLoading ? "读取中…" : "加载更早消息"}
+            </ActionButton>}
+            {onClearOlder && <ActionButton
+              className="rounded-full px-3 py-1 text-xs text-muted hover:text-fg"
+              onClick={() => { archiveAnchor.current = undefined; followTail.current = true; onClearOlder(); }}>
+              回到最新
+            </ActionButton>}
+          </div>}
           {visibleMessages.length === 0 && (
             <motion.div className="chat-welcome  flex flex-col items-center pt-[14vh] text-center" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
               <AgentAvatar size={52} />
@@ -331,21 +323,27 @@ export function ChatPanel({
             </motion.div>
           )}
           {conversation.map((m) =>
-            m.role === "browser" ? <AgentBrowserCard key={m.id} browser={m.browser} /> :
+            m.role === "history-marker" ? <div key={m.id} className="flex items-center justify-center gap-2 text-xs text-muted" data-history-section={m.id}>
+              {m.id === "pins" ? "较早保留的消息（非连续记录）" : m.id === "timeline" ? "聊天记录" :
+                <>中间还有聊天记录<ActionButton disabled={historyLoading} className="rounded-full px-3 py-1 hover:text-fg"
+                  onClick={event => pageHistory(historyGap!.loadNewer, event.currentTarget.parentElement?.previousElementSibling as HTMLElement)}>
+                  加载较新消息
+                </ActionButton></>}
+            </div> : m.role === "browser" ? <AgentBrowserCard key={m.id} browser={m.browser} /> :
             m.role === "credential" ? <CredentialCard key={m.id} request={m.request} changed={credentials.setState} /> :
             m.role === "gate" ? <GateCard key={m.id} taskId={m.taskId} gate={m.gate} openTask={() => openTask(m.taskId)} decide={(value) => window.rally.gates.decide(m.gate.id, value)} /> :
             m.role === "question" ? <QuestionCard key={m.id} {...m.record} answer={(option) => window.rally.tasks.answerOption(m.record.taskId, m.record.question.id, option)} /> : m.role === "system" ? (
-              <motion.div key={m.id} className=" whitespace-pre-wrap break-words text-center text-[12px] leading-relaxed text-faint" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
+              <motion.div key={m.id} data-chat-line={m.id} className=" whitespace-pre-wrap break-words text-center text-[12px] leading-relaxed text-faint" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
                 {m.text}
                 <AttachmentCards items={m.attachments} />
               </motion.div>
             ) : m.role === "user" ? (
-              <motion.div key={m.id} className="" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
+              <motion.div key={m.id} data-chat-line={m.id} className="" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
                 <UserBubble text={m.text} source={m.source} attachments={m.attachments} tasks={tasks} />
                 <DeliveryStatus id={m.id} delivery={m.delivery} act={action} />
               </motion.div>
             ) : (
-              <motion.div key={m.id} className="relative min-w-0 max-w-[88%] self-start rounded-[22px] rounded-tl-md bg-md-surface-low p-4 text-sm leading-relaxed shadow-soft" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
+              <motion.div key={m.id} data-chat-line={m.id} className="relative min-w-0 max-w-[88%] self-start rounded-[22px] rounded-tl-md bg-md-surface-low p-4 text-sm leading-relaxed shadow-soft" initial={{ opacity: 0, y: 8, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={SPRING_LAYOUT}>
                 <AttachmentCards items={m.attachments} />
                 {m.blocks?.length ? m.blocks.filter(block => block.type === "text").map((block, index) => block.type === "text" ? <RichText key={index} text={block.text} /> : null) : m.text.trim() && <RichText text={m.text} className="text-fg" />}
                 {m.taskRef && tasks.find((t) => t.id === m.taskRef) && <TaskCard task={tasks.find((t) => t.id === m.taskRef)!} />}
@@ -405,6 +403,21 @@ export function ChatPanel({
               </motion.div>
             )}
           </AnimatePresence>
+
+          {/* 引用 pill：Feed 里点「和 Rally 讨论这条」塞进来的那条内容 */}
+          {quote && (
+            <div className="flex flex-wrap gap-1.5 px-1.5 pb-1.5 pt-1">
+              <motion.span layout initial={{ scale: 0.78, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.78, opacity: 0 }} transition={SPRING_JELLY}
+                className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-md-secondary-container py-0.5 pl-2.5 pr-1.5 text-[11.5px] font-medium text-md-on-secondary-container"
+                title={`来自 Feed：${quote.title}`}>
+                <Newspaper size={12} className="shrink-0 opacity-80" aria-hidden="true" />
+                <span className="max-w-56 truncate">{quote.title}</span>
+                <ActionButton type="button" aria-label="移除这条 Feed 引用" className="shrink-0 rounded-full p-0.5 text-md-on-secondary-container/75 hover:bg-md-on-secondary-container/12 hover:text-md-on-secondary-container" onClick={() => { setComposerQuote(null); ta.current?.focus(); }}>
+                  <X size={11.5} />
+                </ActionButton>
+              </motion.span>
+            </div>
+          )}
 
           <div className="flex min-w-0 items-end gap-1">
             <div className="flex h-[34px] shrink-0 items-center gap-0.5">

@@ -1,7 +1,8 @@
 import type { AgentTool } from "@rally/agent-core";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@rally/ai";
+import { streamSimple as streamOpenAI } from "@rally/ai/api/openai-completions";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, type Harness } from "./harness.ts";
 
 function normalizeEventOrder(events: Harness["events"]): string[] {
@@ -50,6 +51,105 @@ describe("AgentSession retry and event characterization", () => {
 		expect(harness.eventsOfType("agent_end").map((event) => event.willRetry)).toEqual([true, false]);
 		expect(harness.faux.state.callCount).toBe(2);
 		expect(harness.session.isRetrying).toBe(false);
+	});
+
+	it.each([
+		[503, "Temporary service problem", {}, 2],
+		[503, "Temporary service problem", { "x-should-retry": "false" }, 1],
+		[429, "Too many requests", { "retry-after": "120" }, 1],
+		[429, "insufficient_quota", {}, 1],
+		[401, "invalid_api_key, upstream 503", { "x-should-retry": "true" }, 1],
+		[413, "context_length_exceeded", {}, 1],
+	] as const)(
+		"uses one retry budget for real adapter: HTTP %s / %s (%j)",
+		async (status, message, responseHeaders, expectedCalls) => {
+			const harness = await createHarness({
+				settings: {
+					retry: {
+						enabled: true,
+						maxRetries: 1,
+						baseDelayMs: 1,
+						provider: { maxRetries: 4, maxRetryDelayMs: 50 },
+					},
+				},
+			});
+			harnesses.push(harness);
+			const networkAttempts: number[] = [];
+			const fetch = vi.fn<typeof globalThis.fetch>(
+				async () =>
+					new Response(JSON.stringify({ error: { message } }), {
+						status,
+						headers: { "content-type": "application/json", ...responseHeaders },
+					}),
+			);
+			harness.session.agent.streamFunction = (model, context, options) => {
+				networkAttempts.push(options?.maxRetries ?? 4);
+				return streamOpenAI({ ...model, api: "openai-completions", baseUrl: "https://example.invalid" }, context, {
+					...options,
+					fetch,
+				});
+			};
+
+			await harness.session.prompt("only send to the stub");
+			expect(fetch).toHaveBeenCalledTimes(expectedCalls);
+			expect(networkAttempts).toEqual(Array(expectedCalls).fill(0));
+			expect(harness.eventsOfType("auto_retry_start")).toHaveLength(expectedCalls - 1);
+		},
+	);
+
+	it("cancels an in-flight adapter request without starting another attempt", async () => {
+		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } } });
+		harnesses.push(harness);
+		const { promise: firstCall, resolve: markFirstCall } = Promise.withResolvers<void>();
+		const fetch = vi.fn<typeof globalThis.fetch>(
+			(_url, options) =>
+				new Promise((_, reject) => {
+					options?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+						once: true,
+					});
+					markFirstCall();
+				}),
+		);
+		harness.session.agent.streamFunction = (model, context, options) =>
+			streamOpenAI({ ...model, api: "openai-completions", baseUrl: "https://example.invalid" }, context, {
+				...options,
+				fetch,
+			});
+
+		const prompt = harness.session.prompt("cancel this request");
+		await firstCall;
+		await harness.session.abort();
+		await prompt;
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(harness.eventsOfType("auto_retry_start")).toHaveLength(0);
+		expect(harness.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+	});
+
+	it("reports actual request timeouts and retries only within Pi's allowance", async () => {
+		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } } });
+		harnesses.push(harness);
+		const fetch = vi.fn<typeof globalThis.fetch>(
+			(_url, options) =>
+				new Promise((_, reject) => {
+					options?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+						once: true,
+					});
+				}),
+		);
+		harness.session.agent.streamFunction = (model, context, options) =>
+			streamOpenAI({ ...model, api: "openai-completions", baseUrl: "https://example.invalid" }, context, {
+				...options,
+				timeoutMs: 10,
+				fetch,
+			});
+
+		await harness.session.prompt("wait for timeout");
+		expect(fetch).toHaveBeenCalledTimes(2);
+		expect(harness.eventsOfType("auto_retry_start")).toHaveLength(1);
+		expect(harness.session.messages.at(-1)).toMatchObject({
+			stopReason: "error",
+			providerFailure: { kind: "timeout" },
+		});
 	});
 
 	it("retries multiple transient failures and succeeds on the final attempt", async () => {
@@ -191,6 +291,18 @@ describe("AgentSession retry and event characterization", () => {
 		expect(harness.session.isRetrying).toBe(false);
 		expect(harness.eventsOfType("auto_retry_end").map((event) => event.finalError)).toContain("Retry cancelled");
 		expect(harness.faux.state.callCount).toBe(1);
+	});
+
+	it("accepts cancellation synchronously from the retry announcement", async () => {
+		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 10 } } });
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" })]);
+		harness.session.subscribe((event) => {
+			if (event.type === "auto_retry_start") harness.session.abortRetry();
+		});
+		await harness.session.prompt("do not resume");
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: false, finalError: "Retry cancelled" }]);
 	});
 
 	it("waits for the full loop when retry recovery produces tool calls", async () => {

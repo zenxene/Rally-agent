@@ -26,8 +26,9 @@ export class InactivityProtection {
 		this.events = events;
 		this.options = options;
 		this.now = options.now ?? Date.now;
-		const saved = events.ofKind("inactivity_changed").at(-1)?.data;
-		const lastUser = events.ofKind("chat_message").findLast(event => event.data.role === "user");
+		const saved = events.latest("inactivity_changed")?.data;
+		let lastUser;
+		if (!saved) for (const event of events.scan({ kinds:["chat_message"],key:"chat:role:user",reverse:true })) { lastUser = event; break; }
 		this.lastUserAt = typeof saved?.lastUserAt === "number" ? saved.lastUserAt
 			: lastUser ? Number(lastUser.data.at ?? lastUser.at) : this.now();
 		this.pausedAt = typeof saved?.pausedAt === "number" ? saved.pausedAt : undefined;

@@ -53,6 +53,7 @@ function toTask(view: TaskView): Task {
 	const status = view.status;
 	return {
 		detailsDeferred: view.detailsDeferred,
+		olderMessagesBefore: view.olderMessagesBefore,
 		id: view.id,
 		schedule: view.schedule,
 		roleId: view.roleId,
@@ -82,10 +83,12 @@ function toTask(view: TaskView): Task {
 /** Task transcripts stay outside the board/cache and are fetched only while the tab is visible. */
 export function useTaskDetail(summary: Task, visible: boolean) {
 	const [detail, setDetail] = useState<Task>();
+	const [cursor, setCursor] = useState<{taskId: string; before: number}>();
+	const before = cursor?.taskId === summary.id ? cursor.before : undefined;
 	const [error, setError] = useState("");
 	const refreshNow = useRef<() => void>(() => {});
 	useEffect(() => {
-		if (!summary.detailsDeferred || !visible) return;
+		if ((!summary.detailsDeferred && before === undefined) || !visible) return;
 		let alive = true;
 		let pending = false;
 		let dirty = false;
@@ -97,7 +100,7 @@ export function useTaskDetail(summary: Task, visible: boolean) {
 			pending = true;
 			dirty = false;
 			try {
-				const next = await window.rally.tasks.getDetail(summary.id);
+				const next = await window.rally.tasks.getDetail(summary.id, before);
 				if (alive) { setDetail(toTask(next)); setError(""); }
 			} catch (reason) {
 				if (alive) setError(String(reason));
@@ -109,7 +112,7 @@ export function useTaskDetail(summary: Task, visible: boolean) {
 		const off = window.rally.tasks.onEvent(event => {
 			const affected = event.type === "task" ? event.task.id === summary.id
 				: event.board.tasks.some(task => task.id === summary.id);
-			if (affected) void refresh();
+			if (affected && before === undefined) void refresh();
 		});
 		const recovered = (event: Event) => { if ((event as CustomEvent<boolean>).detail) void refresh(); };
 		refreshNow.current = () => { void refresh(); };
@@ -124,10 +127,14 @@ export function useTaskDetail(summary: Task, visible: boolean) {
 			window.removeEventListener("rally-network", recovered);
 			document.removeEventListener("visibilitychange", refresh);
 		};
-	}, [summary.id, summary.detailsDeferred, visible]);
+	}, [summary.id, summary.detailsDeferred, visible, before]);
 	const loaded = detail?.id === summary.id ? detail : undefined;
+	const task = summary.detailsDeferred || before !== undefined ? { ...summary, messages: loaded?.messages ?? [], toolCalls: loaded?.toolCalls, olderMessagesBefore: loaded?.olderMessagesBefore } : summary;
 	return {
-		task: summary.detailsDeferred ? { ...summary, messages: loaded?.messages ?? [], toolCalls: loaded?.toolCalls } : summary,
+		task,
+		historical: before !== undefined,
+		older: () => { if (task.olderMessagesBefore) { setDetail(undefined); setCursor({taskId: summary.id, before: task.olderMessagesBefore}); } },
+		latest: () => { setDetail(undefined); setCursor(undefined); },
 		loading: Boolean(summary.detailsDeferred && !loaded),
 		error,
 		reload: () => refreshNow.current(),

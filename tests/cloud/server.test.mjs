@@ -71,6 +71,11 @@ test("two devices share the cloud runtime; secrets, conflicts, retries, restart 
 		assert.equal((await post("rpc", b.token, packet(b, "terminal:create", [])))[0], 400);
 		assert.equal((await post("events", b.token, { instance: "wrong", protocol: 1 }))[0], 409);
 		await rpc(a, "identity:update", { name: "测试工位" });
+		assert.equal((await rpc(a, "coach:state")).autoHandoff, true);
+		await rpc(a, "coach:update", { autoHandoff: false, quietStart: "23:00" });
+		await rpc(b, "coach:update", { enabled: true }); // old clients omit the new preference
+		const coach = await rpc(b, "coach:state");
+		assert.deepEqual([coach.enabled, coach.autoHandoff, coach.quietStart], [true, false, "23:00"]);
 		assert.equal((await rpc(b, "identity:state")).name, "测试工位");
 		const [, snapshot] = await post("events", b.token, packet(b, undefined));
 		assert.ok(snapshot.events.some(event => event.data?.name === "测试工位"));
@@ -140,6 +145,7 @@ test("two devices share the cloud runtime; secrets, conflicts, retries, restart 
 		assert.equal((await rpc(b, "chat:state")).messages.filter(m => m.role === "user" && m.text === text).length, 1);
 		await stop(runtime.child);
 		runtime = await start("runtime.ts", /runtime ready/);
+		assert.deepEqual(await rpc(a, "coach:state"), coach);
 		assert.equal((await send())[0], 200);
 		assert.equal((await rpc(b, "chat:state")).messages.filter(m => m.role === "user" && m.text === text).length, 1);
 		assert.equal((await rpc(b, "identity:state")).name, "测试工位");

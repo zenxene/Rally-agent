@@ -78,6 +78,7 @@ export class Scheduler {
 			const lastRun = task.runs[task.runs.length - 1];
 			const stoppedAt = lastRun?.endReason === "interrupted" || lastRun?.endReason === "blocked" ? lastRun.endedAt : undefined;
 			// Interrupted and archived blocked runs need an explicit continuation.
+			if (stoppedAt !== undefined && store.operations.list(task.id).some(op => op.signature && (op.state === "running" || op.state === "unknown"))) continue;
 			if (stoppedAt !== undefined && !task.inputs.some((input) => input.kind === "resume" && !input.deliveredAt && input.at >= stoppedAt)) continue;
 			if (lastRun?.inactivityPausedAt !== undefined && !lastRun.endedAt) {
 				if (active.has(task.id)) continue;

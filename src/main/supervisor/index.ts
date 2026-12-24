@@ -6,7 +6,7 @@ import { managedModelConfigValue } from "./model-config-value.ts";
 
 import type { ChatEvent, RallyPaths, TaskEvent } from "../../shared/ipc.ts";
 import type { WorkspaceState } from "../../shared/workspace.ts";
-import { type QuoteRef, type ReportState, type Task, type TaskBoard, type TaskRun, taskView } from "../../shared/task.ts";
+import { type QuoteRef, type ReportState, type Task, type TaskBoard, type TaskRun, taskSummary, taskView } from "../../shared/task.ts";
 import { ModelStore } from "../model-store.ts";
 import { WorkspaceStore } from "../workspace-store.ts";
 import { FeishuConnection } from "../feishu-connection.ts";
@@ -23,8 +23,10 @@ import { recoverResourceReferences } from "./resource-lifecycle.ts";
 import { MemoryStore } from "../memory-store.ts";
 import { CoachStore } from "../coach-store.ts";
 import { Coach } from "./coach.ts";
+import { contextContinuity, createHandoffCoach } from "./context-coach.ts";
 import { createMemoryTools } from "./memory-tools.ts";
 import { createChatSearchTool } from "./chat-search.ts";
+import { createRecordReadTool } from "./record-evidence.ts";
 import { rallyState } from "./rally-state.ts";
 import { CapabilityCatalog } from "./capability-catalog.ts";
 import { createRouterReadTools } from "./router-tools.ts";
@@ -157,10 +159,10 @@ export class Supervisor {
 			this.qqMail = new QqMailConnection(paths.home, options.credentialVault, options.qqMailTransport);
 			this.ssh = new SshConnections(paths.home, options.credentialVault);
 			const catalog = new CapabilityCatalog(paths.agentDir, () => [paths.mainCwd, this.workspace.base(), ...this.workspace.state().recentProjects]);
-			const approval = this.events.ofKind("approval_mode").at(-1);
+			const approval = this.events.latest("approval_mode");
 			this.autoApprove = approval?.data.enabled === true;
 			this.snapshot = snapshot = new TaskSnapshot(paths.snapshotFile, this.events, (message) => this.main?.addSystemLine(message));
-			this.store = new TaskStore(this.events, () => this.workspace.state().defaultWorkspace, (task, kind) => this.onStoreChange(task, kind), this.audit, this.snapshot.replay());
+			this.store = new TaskStore(this.events, () => this.workspace.state().defaultWorkspace, (task, kind) => this.onStoreChange(task, kind), this.audit, this.snapshot.recover());
 			this.jobs = new JobManager({ store: this.store, processes: this.processes, directory: paths.jobsDir, settingsFile: join(paths.agentDir, "settings.json"), foregroundSeconds: options.jobForegroundSeconds, stopGraceMs: options.jobStopGraceMs,
 				onDone: (job, text) => {
 					const input = this.store.jobDone(job, text);
@@ -207,10 +209,27 @@ export class Supervisor {
 				toolProviders: this.toolProviders,
 				segmentBytes: options.mainSegmentBytes,
 				segmentCompactions: options.mainSegmentCompactions,
+				onRouterChanged: () => this.relay.routerChanged(),
+				handoffRuntime: () => {
+					const live = this.store.list().filter(t => !t.ended && !t.archivedAt);
+					return {
+						tasks: live.map(t => ({ id: t.id, state: taskView(t).status, runId: t.runs.at(-1)?.id })),
+						gates: live.flatMap(t => (t.gates ?? []).map(g => ({ id: g.id, taskId: t.id, runId: g.runId,
+							state: g.decision?.value ?? (g.expiresAt <= Date.now() ? "expired" : "pending") }))),
+						jobs: live.flatMap(t => (t.jobs ?? []).map(j => ({ id: j.id, taskId: t.id, runId: j.runId, state: j.status }))),
+						operations: this.store.operations.handoffState(),
+						schedules: this.schedules.list().map(s => ({ id: s.id, state: (s.enabled ? "enabled:" : "paused:") + (s.revision ?? 1) })),
+						inbox: this.main.handoffInbox(), relays: this.relay.handoffState(),
+					};
+				},
+				continuity: contextContinuity({ events: this.events, tasks: this.store, latestUserId: () => this.main.recentQuoteIds()[0] }),
+				handoffCoach: createHandoffCoach({ models: this.models, events: this.events, tasks: this.store,
+					canRun: () => !this.disposed && this.inactivity.canRun(),
+					selected: () => this.coachSettings.state().model }),
 				taskState: () => rallyState(this.store, this.workers.streamingCount(), this.scheduler.limit, this.autoApprove),
 				scheduleState: () => this.schedules.context(),
 				capabilities,
-				customTools: [createCredentialListTool(this.websiteAccounts), createCredentialRequestTool(this.websiteAccounts, this.store), ...createScheduleTools(() => this.schedules, ref => this.main.quote(ref), { recentTurns: count => this.main.recentContext(count), memory: file => this.memory.read(file) }, () => this.main.recentQuoteIds()), createChatSearchTool((params) => this.main.search(params)), ...createMemoryTools(this.memory, () => !this.disposed), ...createRouterReadTools(() => this.workspace.base(), this.processes, () => catalog.skillPaths), createGitInspectTool(() => this.workspace.base(), join(paths.stateDir, "tool-output", "main"), managedGitRunner(this.processes)), createGithubReadTool(() => this.workspace.base(), join(paths.stateDir, "tool-output", "main"), managedGithubRunner(this.processes)), createFetchPageTool(this.network), ...createWorldTools(this.network), createWebSearchTool(this.toolProviders), ...createMainTaskTools(this.host()), ...createGateTools(this.gates, this.store)],
+				customTools: [createRecordReadTool(this.events, this.store), createCredentialListTool(this.websiteAccounts), createCredentialRequestTool(this.websiteAccounts, this.store), ...createScheduleTools(() => this.schedules, ref => this.main.quote(ref), { recentTurns: count => this.main.recentContext(count), memory: file => this.memory.read(file) }, () => this.main.recentQuoteIds()), createChatSearchTool((params) => this.main.search(params)), ...createMemoryTools(this.memory, () => !this.disposed), ...createRouterReadTools(() => this.workspace.base(), this.processes, () => catalog.skillPaths), createGitInspectTool(() => this.workspace.base(), join(paths.stateDir, "tool-output", "main"), managedGitRunner(this.processes)), createGithubReadTool(() => this.workspace.base(), join(paths.stateDir, "tool-output", "main"), managedGithubRunner(this.processes)), createFetchPageTool(this.network), ...createWorldTools(this.network), createWebSearchTool(this.toolProviders), ...createMainTaskTools(this.host()), ...createGateTools(this.gates, this.store)],
 				memory: () => this.memory.context(),
 				identity: () => this.identity.context(),
 				workspace: () => this.workspace.state(),
@@ -218,20 +237,21 @@ export class Supervisor {
 				onAvailable: () => { this.relay?.available(); this.scheduler?.tick(); },
 				beforeInput: async () => { await this.coach?.interrupt(); },
 				beforeUserTurn: () => this.relay.prepareUserTurn(),
-				onSettled: (aborted) => {
+				onSettled: (aborted, failedRelayIds) => {
 					if (this.disposed) return;
 					this.gates.fallback(this.relay.takeDeliveredGates());
 					this.store.fallbackQuestions(this.relay.takeDeliveredQuestions());
-					this.relay.settled(aborted);
+					this.relay.settled(aborted, failedRelayIds);
 				},
 			});
 			this.relay = new Relay(this.main, this.events, this.store);
-			this.coachSettings = new CoachStore(paths.home);
+			this.coachSettings = new CoachStore(paths.home, (previous, next) => this.coach?.settingsChanged(previous, next));
 			this.coach = new Coach({
 				canRun: () => this.inactivity.canRun(),
 				settings: () => this.coachSettings.state(), models: this.models, memory: this.memory, events: this.events, audit: this.audit, processes: this.processes, agentDir: paths.agentDir,
 				messages: () => this.main.state().messages, history: (since, until) => this.main.history(since, until),
 				lastUserAt: () => this.inactivity.state().lastUserAt, mainBusy: () => this.main.isBusy() || !this.main.canReceiveRelay(),
+				tryQuietHandoff: (windowDay, current, signal) => this.main.tryQuietHandoff(windowDay, current, signal),
 				tasks: () => this.store.list(), schedules: () => this.schedules.list(), capabilities,
 				deliverIdea: render => this.relay.idea(render), now: options.coachNow, random: options.coachRandom,
 			});
@@ -389,7 +409,7 @@ export class Supervisor {
 
 	/** The user opened or focused a client. Coaches use it to tell presence from absence. */
 	userSeen(): void {
-		if (this.disposed || Date.now() - (this.events.ofKind("user_seen").at(-1)?.at ?? 0) < 60 * 60 * 1000) return;
+		if (this.disposed || Date.now() - (this.events.latest("user_seen")?.at ?? 0) < 60 * 60 * 1000) return;
 		this.events.append("user_seen", {});
 	}
 
@@ -406,7 +426,7 @@ export class Supervisor {
 		if (archived && !this.store.get(taskId)?.ended) {
 			void this.workers.closeTask(taskId).catch(error => console.error("Archived worker cleanup failed", error));
 		}
-		const board = this.board();
+		const board = this.board(false);
 		this.options.emitTask({ type: "snapshot", board });
 		return board;
 	}
@@ -425,17 +445,18 @@ export class Supervisor {
 				...(task.jobs ?? []).filter(job => /^J-\d+$/.test(job.id)).map(job => join(this.paths.jobsDir, `${job.id}.log`)),
 				...(task.services ?? []).filter(service => /^S-\d+$/.test(service.id)).map(service => join(this.paths.jobsDir, `${service.id}.log`))];
 			for (const file of files) { try { unlinkSync(file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } }
+			this.schedules.holdUnverified(task);
 			this.store.finishDelete(taskId);
 			this.resources.release(`task:${taskId}`);
 			this.options.emitServices?.(this.services.state());
-			return this.board();
+			return this.board(false);
 		} finally { this.store.abortDelete(taskId); }
 	}
 
 	setAutoApprove(enabled: boolean): TaskBoard {
 		this.autoApprove = enabled;
 		this.events.append("approval_mode", { enabled });
-		const board = this.board();
+		const board = this.board(false);
 		this.options.emitTask({ type: "snapshot", board });
 		return board;
 	}
@@ -444,7 +465,7 @@ export class Supervisor {
 	approve(taskId: string): TaskBoard {
 		this.store.approve(taskId, "button", []);
 		this.scheduler.tick();
-		return this.board();
+		return this.board(false);
 	}
 
 	/** Button cancel: a direct control action, but it still ends the task as cancelled. */
@@ -452,7 +473,7 @@ export class Supervisor {
 		this.store.cancelRunning(taskId, "main", { actor: "user", basis: [] });
 		void this.workers.abort(taskId);
 		this.scheduler.tick();
-		return this.board();
+		return this.board(false);
 	}
 
 	/** Direct user answers, either a selected option or text entered on the question card. */
@@ -465,7 +486,7 @@ export class Supervisor {
 			this.scheduler.tick();
 			this.relay.available();
 		}).catch(error => { if (!this.disposed) this.main.addSystemLine(`闲置保护恢复失败：${String(error)}`); });
-		return this.board();
+		return this.board(false);
 	}
 
 	private readonly pendingAccessUpdates = new Set<string>();
@@ -475,13 +496,13 @@ export class Supervisor {
 				this.pendingAccessUpdates.add(task.id);
 				setTimeout(() => {
 					this.pendingAccessUpdates.delete(task.id);
-					if (!this.disposed && this.store.get(task.id)) this.options.emitTask({ type: "task", task: this.store.view(task) });
+					if (!this.disposed && this.store.get(task.id)) this.options.emitTask({ type: "task", task: taskSummary(taskView(task)) });
 				}, 100).unref();
 			}
 			return;
 		}
 		if (kind === "task_deleted") {
-			this.options.emitTask({ type: "deleted", taskId: task.id, board: this.board() });
+			this.options.emitTask({ type: "deleted", taskId: task.id, board: this.board(false) });
 			return;
 		}
 		if (["task_created", "task_updated", "task_input"].includes(kind)) {
@@ -496,7 +517,7 @@ export class Supervisor {
 			try { const state = this.workspace.recordProject(task.cwd); this.options.emitWorkspace?.(state); }
 			catch (error) { this.main.addSystemLine(`最近项目记录失败：${String(error)}`); }
 		}
-		this.options.emitTask({ type: "task", task: this.store.view(task) });
+		this.options.emitTask({ type: "task", task: taskSummary(taskView(task)) });
 		if (kind === "task_created" || kind === "task_approved" || kind === "task_updated" || kind === "task_ended")
 			this.scheduler?.tick();
 	}
@@ -523,7 +544,7 @@ export class Supervisor {
 		question?: string | null,
 		options?: string[],
 	): ReportResult {
-		const attachments = [...new Map(this.store.timeline(task.id).filter(call => call.runId === runId && (call.name === "resource_publish" || call.name === "image_gen") && call.status === "ok").flatMap(call => call.attachments ?? []).map(ref => [ref.id, ref])).values()];
+		const attachments = [...new Map(this.store.attachedTools(task.id).filter(call => call.runId === runId && (call.name === "resource_publish" || call.name === "image_gen") && call.status === "ok").flatMap(call => call.attachments ?? []).map(ref => [ref.id, ref])).values()];
 		const result = this.store.report(task.id, runId, state, summary, question, options, attachments);
 		this.workers.noteReport(task.id, state);
 		const notifiedMain = result.attentionOpened || (!result.attention && state !== "progress");
@@ -536,9 +557,9 @@ export class Supervisor {
 		for (const task of this.store.list()) {
 			if (task.ended) continue;
 			const open = task.runs.find((run) => !run.endedAt);
-			if (!open) continue;
-			if (open.inactivityPausedAt !== undefined) continue;
-			this.store.endRunInterrupted(task.id, "interrupted");
+			if (!open) { this.store.operations.reconcile(task); continue; }
+			this.store.recoverWorker(task, open);
+			if (!open.endedAt) continue;
 			interrupted.push(this.store.get(task.id) ?? task);
 		}
 		return interrupted;
@@ -567,7 +588,7 @@ export class Supervisor {
 				const sshCount = this.sshSessions.killTask(taskId);
 				return sshCount + await this.jobs.killTask(taskId);
 			},
-			board: () => this.board(),
+			board: () => this.board(false),
 			roleWorker: id => { const role = this.roleWorkers.get(id); return role && { id: role.id, name: role.name, summary: role.summary }; },
 		};
 	}

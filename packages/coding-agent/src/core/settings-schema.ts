@@ -16,6 +16,10 @@ const CompactionModelOverrideSchema = Type.Object({
 });
 
 const CompactionSettingsSchema = Type.Object({
+	continuityBudget: Type.Optional(Type.Object({
+		summary: Type.Integer({ minimum: 256, maximum: 8192, default: 4096 }),
+		index: Type.Integer({ minimum: 64, maximum: 2048, default: 1024 }),
+	}, { description: "Experimental Rally Router checkpoint budgets (not Pi fixed-tail settings)." })),
 	enabled: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.compaction.enabled })),
 	reserveTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.reserveTokens })),
 	keepRecentTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.keepRecentTokens })),

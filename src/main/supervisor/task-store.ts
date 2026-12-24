@@ -27,6 +27,9 @@ import type { ServiceRecord } from "../../shared/services.ts";
 import type { EventKind, EventLog, LoggedEvent } from "./event-log.ts";
 import type { AuditLog } from "./audit.ts";
 
+import { captureToolEvidence } from "./record-evidence.ts";
+import { WorkerOperations, type WorkerOperation } from "./worker-operations.ts";
+
 export interface CreateTaskInput {
 	schedule?: Task["schedule"];
 	title: string;
@@ -47,7 +50,12 @@ export interface ScopeWarning {
 	paths: string[];
 }
 
+export function verificationSummary(ops: readonly WorkerOperation[]): string {
+	return "操作结果未知，已暂停，不会自动重放。请核对收件箱、订单或文件等实际结果：" + ops.slice(0, 6).map(op => op.tool + " (" + op.id + ")").join("、");
+}
+
 export class TaskStore {
+	readonly operations: WorkerOperations;
 	private readonly tasks = new Map<string, Task>();
 	private readonly workspaceDir: string | (() => string);
 	private readonly events: EventLog;
@@ -55,23 +63,21 @@ export class TaskStore {
 	private readonly onChange: (task: Task, kind: string) => void;
 	private nextTask = 1045;
 	private nextAttention = 1;
-	private readonly activities = new Map<string, ToolCall[]>();
-	private readonly conversations = new Map<string, AssistantMessageView[]>();
-	private readonly accesses = new Map<string, TaskAccess[]>();
-	private readonly accessKeys = new Map<string, Set<string>>();
+	/** Only unsaved live output belongs in RAM; completed transcript bodies stay in the journal. */
+	private readonly drafts = new Map<string, AssistantMessageView>();
 	private readonly changedFileSets = new Map<string, Set<string>>();
 	private readonly deleting = new Set<string>();
 	private readonly deleted = new Set<string>();
 	private deletedJobSequence = 0;
 	private deletedServiceSequence = 0;
 
-	constructor(events: EventLog, workspaceDir: string | (() => string), onChange: (task: Task, kind: string) => void, audit?: AuditLog, recovery?: readonly LoggedEvent[]) {
+	constructor(events: EventLog, workspaceDir: string | (() => string), onChange: (task: Task, kind: string) => void, audit?: AuditLog, recovery?: Iterable<LoggedEvent>) {
 		this.events = events;
+		this.operations = new WorkerOperations(events);
 		this.audit = audit;
 		this.workspaceDir = workspaceDir;
 		this.onChange = onChange;
-		this.replay(recovery ?? events.all());
-		for (const [id, entries] of this.accesses) this.accessKeys.set(id, new Set(entries.map(accessKey)));
+		this.replay(recovery ?? events.scan());
 		for (const task of this.tasks.values()) this.changedFileSets.set(task.id, new Set(task.changedFiles ?? []));
 	}
 
@@ -121,8 +127,7 @@ export class TaskStore {
 	}
 	private erase(taskId: string): void {
 		this.deleted.add(taskId); this.deleting.delete(taskId);
-		this.tasks.delete(taskId); this.activities.delete(taskId); this.conversations.delete(taskId); this.accesses.delete(taskId);
-		this.accessKeys.delete(taskId); this.changedFileSets.delete(taskId);
+		this.operations.forget(taskId); this.tasks.delete(taskId); this.drafts.delete(taskId); this.changedFileSets.delete(taskId);
 	}
 	private assertNotDeleting(taskId: string): void {
 		if (this.deleting.has(taskId)) throw new TaskError("TASK_DELETING", "任务正在删除，请稍后操作");
@@ -185,73 +190,176 @@ export class TaskStore {
 		this.onChange(task, "task_archived");
 	}
 
-	view(task: Task, now = Date.now()) {
-		return { ...taskView(task, now), toolCalls: this.timeline(task.id).slice(-20), assistantMessages: this.assistantMessages(task.id) };
+	/** Page in first-seen order, but read the final version of each logical item.
+	 * Only compact index rows are examined for total/offset; fetch bodies for the selected page. */
+	private detailRows(taskId: string, kind: "tool_activity" | "assistant_message" | "access_recorded", reverse: boolean) {
+		this.require(taskId);
+		const prefix = (kind === "tool_activity" ? "task-tool:" : kind === "assistant_message" ? "task-message:" : "task-access:") + taskId + ":";
+		const records = new Map<string, number>();
+		for (const row of this.events.scanRows({ key: "task:" + taskId, kinds: [kind] })) {
+			const key = row.keys.find(item => item.startsWith(prefix));
+			if (key) records.set(key, row.seq);
+		}
+		const seqs = [...records.values()];
+		return reverse ? seqs.reverse() : seqs;
 	}
 
+	private original(seq: number): LoggedEvent {
+		const event = this.events.at(seq);
+		if (!event) throw new TaskError("TASK_DETAIL_MISSING", "无法读取任务原文：" + seq);
+		return event;
+	}
+
+	/** Read at most one screen, newest logical entries first. An older item's late
+	 * final update must neither move it nor make a cursor skip/duplicate a neighbour. */
+	private recentDetails(taskId: string, kind: "assistant_message" | "tool_activity", limit: number, before?: number) {
+		const prefix = (kind === "tool_activity" ? "task-tool:" : "task-message:") + taskId + ":";
+		const rows: { first: number; last: number }[] = [];
+		for (const row of this.events.scanRows({key: "task:" + taskId, kinds: [kind], reverse: true, toSeq: before === undefined ? undefined : before - 1})) {
+			const key = row.keys.find(item => item.startsWith(prefix));
+			if (!key) continue;
+			const first = this.events.scanRows({key, kinds: [kind]}).next().value;
+			if (first?.seq !== row.seq) continue;
+			const last = this.events.scanRows({key, kinds: [kind], reverse: true}).next().value;
+			if (!last) throw new TaskError("TASK_DETAIL_MISSING", "任务记录已更改");
+			rows.push({first: first.seq, last: last.seq});
+			if (rows.length > limit) break;
+		}
+		const page = rows.slice(0, limit).reverse();
+		return { events: page.map(row => this.original(row.last)), before: rows.length > limit ? page[0].first : undefined };
+	}
+
+	view(task: Task, now = Date.now(), beforeMessageSeq?: number) {
+		const page = this.recentDetails(task.id, "assistant_message", 32, beforeMessageSeq);
+		const transcript = page.events.map(event => event.data.message as AssistantMessageView);
+		const draft = this.drafts.get(task.id);
+		if (draft && beforeMessageSeq === undefined) {
+			const prior = transcript.findIndex(item => item.id === draft.id);
+			if (prior >= 0) transcript[prior] = draft; else transcript.push(draft);
+		}
+		return { ...taskView(task, now), toolCalls: this.recentDetails(task.id, "tool_activity", 20).events.map(event => this.displayTool(task, event.data.call as ToolCall)),
+			assistantMessages: transcript.map(message => this.displayMessage(task, message, message === draft)),
+			olderMessagesBefore: page.before };
+	}
+
+	private displayMessage(task: Task, message: AssistantMessageView, live: boolean) {
+		const toolCalls = message.blocks.flatMap(block => {
+			const call = block.type === "tool" && this.tool(task.id, block.toolCallId);
+			return call ? [call] : [];
+		});
+		return { ...message, blocks: message.blocks.map(block => ({...block})), toolCalls,
+			attachments: [...new Map(toolCalls.flatMap(call => call.attachments ?? []).map(ref => [ref.id, ref])).values()],
+			streaming: live && message.streaming && !task.ended && !task.runs.find(run => run.id === message.runId)?.endedAt };
+	}
+
+	/** Backwards-compatible explicit full transcript; normal view() loads just the current page. */
 	assistantMessages(taskId: string): AssistantMessageView[] {
-		const calls = new Map(this.timeline(taskId).map((call) => [call.id, call]));
 		const task = this.require(taskId);
-		return (this.conversations.get(taskId) ?? []).map((message) => ({ ...message,
-			attachments: [...new Map(message.blocks.flatMap(block => block.type === "tool" ? calls.get(block.toolCallId)?.attachments ?? [] : []).map(ref => [ref.id, ref])).values()],
-			blocks: message.blocks.map((block) => ({ ...block })),
-			streaming: message.streaming && !task.ended && !task.runs.find((run) => run.id === message.runId)?.endedAt,
-			toolCalls: message.blocks.flatMap((block) => { const call = block.type === "tool" ? calls.get(block.toolCallId) : undefined; return call ? [{ ...call }] : []; }),
-		}));
+		const messages = this.detailRows(taskId, "assistant_message", false).map(seq => this.original(seq).data.message as AssistantMessageView);
+		const draft = this.drafts.get(taskId);
+		if (draft) { const prior = messages.findIndex(m => m.id === draft.id); if (prior < 0) messages.push(draft); else messages[prior] = draft; }
+		return messages.map(message => this.displayMessage(task, message, message === draft));
+	}
+
+	lastMessageSequence(taskId: string, runId: string): number {
+		const prefix = "task-message:" + taskId + ":" + runId + ":assistant:";
+		let max = 0;
+		for (const row of this.events.scanRows({key: "task:" + taskId, kinds: ["assistant_message"]})) {
+			const key = row.keys.find(item => item.startsWith(prefix));
+			if (key) max = Math.max(max, Number(key.slice(prefix.length)) || 0);
+		}
+		return max;
 	}
 
 	recordAssistant(taskId: string, message: AssistantMessageView, persist: boolean): void {
 		const task = this.require(taskId);
-		this.applyAssistant(taskId, message);
-		if (persist) this.events.append("assistant_message", { taskId, message });
+		if (persist) {
+			this.events.append("assistant_message", { taskId, message });
+			if (this.drafts.get(taskId)?.id === message.id) this.drafts.delete(taskId);
+		} else this.drafts.set(taskId, structuredClone(message));
 		this.onChange(task, "assistant_message");
 	}
 
-	private applyAssistant(taskId: string, message: AssistantMessageView): void {
-		const messages = this.conversations.get(taskId) ?? [];
-		const index = messages.findIndex((item) => item.id === message.id);
-		const copy = structuredClone(message);
-		if (index === -1) messages.push(copy);
-		else messages[index] = copy;
-		this.conversations.set(taskId, messages);
+	private displayTool(task: Task, call: ToolCall): ToolCall {
+		return { ...call, status: call.status === "running" && (task.ended || task.runs.find(run => run.id === call.runId)?.endedAt || task.runs.every(run => run.endedAt)) ? "interrupted" : call.status };
 	}
 
-	timeline(taskId: string): ToolCall[] {
+	tool(taskId: string, id: string): ToolCall | undefined {
 		const task = this.require(taskId);
-		return (this.activities.get(taskId) ?? []).map((call) => ({ ...call, status: call.status === "running" && (task.ended || task.runs.find((run) => run.id === call.runId)?.endedAt || task.runs.every((run) => run.endedAt)) ? "interrupted" as const : call.status }));
+		for (const event of this.events.scan({key: "task-tool:" + taskId + ":" + id, kinds: ["tool_activity"], reverse: true}))
+			return this.displayTool(task, event.data.call as ToolCall);
+		return undefined;
 	}
+
+	/** Recover attachment owners even when the producing tool is no longer hot. */
+	attachedTools(taskId: string): ToolCall[] { return this.keyedTools(taskId, "task-tools-attached:" + taskId).filter(call => call.attachments?.length); }
+
+	unclosedTools(taskId: string, runId: string): ToolCall[] {
+		return this.keyedTools(taskId, "task-tools-running:" + taskId + ":" + runId).filter(call => call.runId === runId && call.endedAt === undefined && (call.status === "running" || call.status === "interrupted"));
+	}
+
+	/** Recovery needs only owner IDs, not the old call input/output or attachment metadata. */
+	attachedToolRefIds(taskId: string): string[] {
+		const ids = new Set<string>();
+		for (const item of this.keyedToolRows(taskId, "task-tools-attached:" + taskId))
+			for (const key of item.keys) if (key.startsWith("resource-ref:")) ids.add(key.slice("resource-ref:".length));
+		return [...ids];
+	}
+
+	private keyedTools(taskId: string, key: string): ToolCall[] {
+		const task = this.require(taskId);
+		return Array.from(this.keyedToolRows(taskId, key), row => this.displayTool(task, this.original(row.seq).data.call as ToolCall));
+	}
+
+	private *keyedToolRows(taskId: string, key: string) {
+		const candidates = new Set<string>(), prefix = "task-tool:" + taskId + ":";
+		for (const row of this.events.scanRows({key, kinds: ["tool_activity"]})) {
+			const logicalKey = row.keys.find(item => item.startsWith(prefix));
+			if (logicalKey) candidates.add(logicalKey);
+		}
+		for (const logicalKey of candidates) {
+			const item = this.events.scanRows({key: logicalKey, kinds: ["tool_activity"], reverse: true}).next().value;
+			if (item?.keys.includes(key)) yield item;
+		}
+	}
+
+	toolPage(taskId: string, offset: number, limit: number) {
+		const task = this.require(taskId), seqs = this.detailRows(taskId, "tool_activity", true);
+		return { offset, total: seqs.length, nextOffset: offset + limit < seqs.length ? offset + limit : null,
+			items: seqs.slice(offset, offset + limit).map(seq => this.displayTool(task, this.original(seq).data.call as ToolCall)) };
+	}
+
+	timeline(taskId: string): ToolCall[] { return this.toolPage(taskId, 0, Number.MAX_SAFE_INTEGER).items.reverse(); }
+
+	captureToolEvidence(result: unknown): ToolCall["evidence"] { return captureToolEvidence(this.events, result); }
 
 	recordTool(taskId: string, call: ToolCall): void {
 		const task = this.require(taskId);
-		this.applyTool(taskId, call);
 		this.events.append("tool_activity", { taskId, call });
 		this.onChange(task, "tool_activity");
 	}
 
-	private applyTool(taskId: string, call: ToolCall): void {
-		const calls = this.activities.get(taskId) ?? [];
-		const index = calls.findIndex((item) => item.id === call.id);
-		if (index === -1) calls.push({ ...call });
-		else calls[index] = { ...call };
-		this.activities.set(taskId, calls);
+	accessPage(taskId: string, offset: number, limit: number) {
+		const seqs = this.detailRows(taskId, "access_recorded", false);
+		return { offset, total: seqs.length, nextOffset: offset + limit < seqs.length ? offset + limit : null,
+			items: seqs.slice(offset, offset + limit).map(seq => this.original(seq).data.access as TaskAccess) };
 	}
 
-	access(taskId: string): TaskAccess[] {
+	*createdFiles(taskId: string): Iterable<string> {
 		this.require(taskId);
-		return structuredClone(this.accesses.get(taskId) ?? []);
+		for (const event of this.events.scan({key: "task-access-created:" + taskId, kinds: ["access_recorded"]})) {
+			const access = event.data.access as TaskAccess;
+			if (access.kind === "fs_write" && access.created) yield access.target;
+		}
 	}
+
+	access(taskId: string): TaskAccess[] { return this.accessPage(taskId, 0, Number.MAX_SAFE_INTEGER).items; }
 
 	recordAccess(taskId: string, access: TaskAccess): void {
 		const task = this.require(taskId);
-		const entries = this.accesses.get(taskId) ?? [];
-		const keys = this.accessKeys.get(taskId) ?? new Set<string>();
-		const key = accessKey(access);
-		if (keys.has(key)) return;
+		const key = "task-access:" + taskId + ":" + accessKey(access);
+		if (!this.events.scanRows({key, kinds: ["access_recorded"]}).next().done) return;
 		this.events.append("access_recorded", { taskId, access });
-		keys.add(key);
-		this.accessKeys.set(taskId, keys);
-		entries.push({ ...access });
-		this.accesses.set(taskId, entries);
 		// access_recorded is already durable and replay reconstructs changedFiles from it.
 		// Do not write an ever-growing full task for every file in a recursive deletion.
 		if ((access.kind === "fs_write" || access.kind === "fs_delete") && access.coverage !== "command_scope") {
@@ -343,6 +451,10 @@ export class TaskStore {
 		this.assertNotDeleting(taskId);
 		const task = this.require(taskId);
 		const last = task.runs.at(-1);
+		if (last?.endedAt !== undefined) {
+			const unknown = this.operations.reconcile(task);
+			if (unknown.length) throw new TaskError("RESULT_UNKNOWN", verificationSummary(unknown) + "。核实后如需新的操作，请用新的明确授权创建任务。");
+		}
 		if (!task.ended && last?.endReason !== "interrupted" && last?.lastReport?.state !== "blocked") throw new TaskError("NOT_ENDED", "任务尚未结束，请用 task_steer");
 		if (last && !last.endedAt) this.endRun(task, last, "blocked");
 		task.ended = undefined;
@@ -394,6 +506,7 @@ export class TaskStore {
 		const updatedAt = Date.now();
 		this.events.append(kind, { task: { ...task, jobs, updatedAt }, jobId: job.id, runId: job.runId });
 		task.jobs = jobs; task.updatedAt = updatedAt;
+		if (kind === "job_exited") this.operations.settleJob(task, job.id);
 		this.onChange(task, kind);
 	}
 
@@ -474,6 +587,10 @@ export class TaskStore {
 
 	startRun(taskId: string, trigger: TaskRun["trigger"], model: string): TaskRun {
 		const task = this.require(taskId);
+		if (task.runs.length) {
+			const uncertain = this.operations.reconcile(task);
+			if (uncertain.length) throw new TaskError("RESULT_UNKNOWN", verificationSummary(uncertain));
+		}
 		const run: TaskRun = {
 			id: `${task.id}-R${task.runs.length + 1}`,
 			n: task.runs.length + 1,
@@ -555,11 +672,28 @@ export class TaskStore {
 		this.endRun(task, run, reason);
 	}
 
+	/** Stop only this run. The task stays open, so its schedule cannot dispatch another occurrence. */
+	pauseForVerification(task: Task, run: TaskRun, reason: string): void {
+		if (task.ended || run.endedAt !== undefined) return;
+		run.lastReport = { state: "blocked", at: Date.now(), summary: reason };
+		run.recoveryFence = true;
+		this.endRun(task, run, "interrupted");
+		this.onChange(task, "run_ended");
+	}
+
+	/** Never wake an inactivity-paused task with a lost receipt. */
+	recoverWorker(task: Task, run: TaskRun): void {
+		const unresolved = this.operations.reconcile(task);
+		if (unresolved.length) this.pauseForVerification(task, run, verificationSummary(unresolved));
+		else if (run.inactivityPausedAt === undefined) this.endRunInterrupted(task.id, "interrupted");
+	}
+
 	setInactivityPause(taskId: string, at: number | undefined): void {
 		const task = this.require(taskId);
 		const run = task.runs.find(item => !item.endedAt);
 		if (!run || task.ended || run.inactivityPausedAt === at) return;
 		run.inactivityPausedAt = at;
+		if (at !== undefined) run.recoveryFence = true;
 		this.commit(task, "task_updated", { runId: run.id, inactivityPausedAt: at });
 	}
 
@@ -699,21 +833,24 @@ export class TaskStore {
 		return task;
 	}
 
-	private replay(records: readonly LoggedEvent[]): void {
+	private replay(records: Iterable<LoggedEvent>): void {
 		const changedFiles = new Map<string, Set<string>>();
 		const updated = new Map<string, number>();
-		// Tombstones win even over late shutdown facts or cached pre-delete snapshots.
-		for (const event of records) if (event.kind === "task_deleted" && typeof event.data.taskId === "string") {
-			this.deleted.add(event.data.taskId);
-			const numeric = Number(event.data.taskId.slice(2));
-			if (Number.isFinite(numeric)) this.nextTask = Math.max(this.nextTask, numeric + 1);
-			if (typeof event.data.nextAttention === "number") this.nextAttention = Math.max(this.nextAttention, event.data.nextAttention);
-			if (typeof event.data.jobSequence === "number") this.deletedJobSequence = Math.max(this.deletedJobSequence, event.data.jobSequence);
-			if (typeof event.data.serviceSequence === "number") this.deletedServiceSequence = Math.max(this.deletedServiceSequence, event.data.serviceSequence);
-		}
 		for (const event of records) {
+			if (event.kind === "task_deleted" && typeof event.data.taskId === "string") {
+				this.erase(event.data.taskId);
+				const numeric = Number(event.data.taskId.slice(2));
+				if (Number.isFinite(numeric)) this.nextTask = Math.max(this.nextTask, numeric + 1);
+				if (typeof event.data.nextAttention === "number") this.nextAttention = Math.max(this.nextAttention, event.data.nextAttention);
+				if (typeof event.data.jobSequence === "number") this.deletedJobSequence = Math.max(this.deletedJobSequence, event.data.jobSequence);
+				if (typeof event.data.serviceSequence === "number") this.deletedServiceSequence = Math.max(this.deletedServiceSequence, event.data.serviceSequence);
+				continue;
+			}
 			const taskId = typeof event.data.taskId === "string" ? event.data.taskId : (event.data.task as Task | undefined)?.id;
 			if (taskId && this.deleted.has(taskId)) continue;
+			if (event.kind === "worker_operation" && taskId && event.data.op) {
+				this.operations.restore(taskId, event.data.op as WorkerOperation); continue;
+			}
 			if (event.kind === "task_files_changed" && taskId && Array.isArray(event.data.files)) {
 				const files = changedFiles.get(taskId) ?? new Set<string>();
 				for (const file of event.data.files) if (typeof file === "string") files.add(file);
@@ -721,24 +858,13 @@ export class TaskStore {
 				updated.set(taskId, Number(event.data.updatedAt) || event.at);
 			}
 			if (event.kind === "access_recorded" && typeof event.data.taskId === "string" && event.data.access) {
-				const entries = this.accesses.get(event.data.taskId) ?? [];
 				const access = event.data.access as TaskAccess;
-				entries.push(structuredClone(access));
-				this.accesses.set(event.data.taskId, entries);
 				updated.set(event.data.taskId, access.at);
 				if ((access.kind === "fs_write" || access.kind === "fs_delete") && access.coverage !== "command_scope") {
 					const files = changedFiles.get(event.data.taskId) ?? new Set<string>();
 					files.add(access.target);
 					changedFiles.set(event.data.taskId, files);
 				}
-				continue;
-			}
-			if (event.kind === "assistant_message" && typeof event.data.taskId === "string" && event.data.message) {
-				this.applyAssistant(event.data.taskId, { ...event.data.message as AssistantMessageView, streaming: false });
-				continue;
-			}
-			if (event.kind === "tool_activity" && typeof event.data.taskId === "string" && event.data.call) {
-				this.applyTool(event.data.taskId, event.data.call as ToolCall);
 				continue;
 			}
 			const candidate = event.data.task as Task | undefined;

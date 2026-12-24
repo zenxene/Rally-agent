@@ -1,4 +1,6 @@
 import type { AssistantMessage } from "../types.ts";
+import { normalizeProviderError, safeJsonStringify } from "./error-body.ts";
+import { isContextOverflowMessage } from "./overflow.ts";
 
 function buildProviderErrorPattern(patterns: readonly string[]): RegExp {
 	return new RegExp(patterns.join("|"), "i");
@@ -20,6 +22,11 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	"insufficient_quota",
 	"out of budget",
 	"quota exceeded",
+	"quota[_ -]exhausted",
+	"insufficient[_ -]balance",
+	"credit[_ -]balance",
+	"(?:weekly|monthly|daily|subscription)[_ -](?:usage[_ -])?limit[_ -]reached",
+	"usage[_ -]limit[_ -]reached",
 	"billing",
 
 	// Sign in with ChatGPT: the subscription's shared usage limit, which resets
@@ -43,8 +50,6 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"model is at capacity",
 	"rate.?limit",
 	"too many requests",
-	// Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057).
-	"(?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9])",
 	// Also matches "The service is temporarily unavailable" (#10965).
 	"service.?(?:is.?)?(?:temporarily.?)?unavailable",
 	"server.?error",
@@ -108,10 +113,6 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// sent, e.g. after the Bedrock SDK's 5-minute session timeout (#10379).
 	"pending stream has been canceled",
 
-	// Provider-requested retry delay cap failures should flow through the outer
-	// retry policy so callers can surface/abort the backoff (#1123).
-	"retry delay",
-
 	// Explicit retry guidance emitted mid-stream by OpenAI Responses and Bedrock
 	// stream exceptions (#6019).
 	"you can retry your request",
@@ -126,6 +127,107 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"subscription_sharing_usage_unavailable",
 	"subscription_sharing_user_unavailable",
 ]);
+
+export type ProviderFailureKind =
+	| "cancelled"
+	| "timeout"
+	| "context"
+	| "auth"
+	| "quota"
+	| "rate_limit"
+	| "network"
+	| "server"
+	| "invalid"
+	| "unknown";
+
+/** Classification is for model traffic. It does not make a side effect safe to replay. */
+export interface ProviderFailure {
+	kind: ProviderFailureKind;
+	retryable: boolean;
+	retryAfterMs?: number;
+}
+
+export function providerRetryAfterMs(headers: Headers): number | undefined {
+	const retryAfterMs = headers.get("retry-after-ms");
+	if (retryAfterMs !== null && Number.isFinite(Number(retryAfterMs))) return Math.max(0, Number(retryAfterMs));
+	const retryAfter = headers.get("retry-after");
+	if (!retryAfter) return undefined;
+	const seconds = Number(retryAfter);
+	const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+	return Number.isFinite(delay) ? Math.max(0, delay) : undefined;
+}
+
+const AUTH_PATTERN =
+	/invalid[_ -](?:x-)?api[_ -]?key|api.?key.*(?:not configured|not found|required)|no api key|invalid_grant|authentication[_ -]error|unauthori[sz]ed|permission[_ -]denied|invalid[_ -](?:auth|access)[_ -]token|token[_ -](?:expired|revoked)|ExpiredTokenException|(?:invalid|expired|missing)[_ -]credentials/i;
+const CANCEL_PATTERN =
+	/\b(?:AbortError|APIUserAbortError)\b|^(?:(?:the )?request (?:was )?)?(?:aborted|cancelled|canceled)[.!]?$|\bcancel(?:led|ed) by (?:the )?user\b/i;
+const TIMEOUT_PATTERN = /timed? out|timeout|deadline[_ -]exceeded/i;
+const NETWORK_PATTERN =
+	/fetch failed|network[_ -]?error|connection|socket|ENOTFOUND|EAI_AGAIN|E(?:CONNRESET|CONNREFUSED|PIPE)|getaddrinfo|reset before headers|upstream.?connect|terminated|stream.*(?:closed|interrupted|disconnected|failed|ended|cut short|has been canceled)/i;
+const RATE_LIMIT_PATTERN = /rate.?limit|too many requests|throttl|ResourceExhausted/i;
+
+function statusFromText(text: string): number | undefined {
+	const matched = text.match(
+		/^\s*(?:Error:\s*)?(?:([45]\d{2})(?=[:\s]|$)|(?:[^:\n]+? API error|HTTP(?: status(?: code)?)?)\s*[:(]?\s*([45]\d{2})(?=[:\s)]|$))/i,
+	);
+	return matched ? Number(matched[1] ?? matched[2]) : undefined;
+}
+
+export function classifyProviderFailure(error: unknown, provider?: string): ProviderFailure {
+	const normalized = error instanceof Error ? normalizeProviderError(error) : undefined;
+	const record = error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
+	const message =
+		normalized?.message ??
+		(typeof error === "string"
+			? error
+			: typeof record?.message === "string"
+				? record.message
+				: safeJsonStringify(error));
+	const status = normalized?.status ?? (typeof record?.status === "number" ? record.status : statusFromText(message));
+	const text = [
+		message,
+		normalized?.body,
+		record?.code,
+		record?.name,
+		record?.error && !normalized ? safeJsonStringify(record.error) : undefined,
+	]
+		.filter((value): value is string | number => typeof value === "string" || typeof value === "number")
+		.join("\n");
+	const permanent = (kind: ProviderFailureKind): ProviderFailure => ({ kind, retryable: false });
+	const headers = record?.headers instanceof Headers ? record.headers : undefined;
+	const transient = (kind: ProviderFailureKind): ProviderFailure => {
+		const delay = headers && providerRetryAfterMs(headers);
+		return {
+			kind,
+			retryable: headers?.get("x-should-retry") !== "false",
+			...(delay === undefined ? {} : { retryAfterMs: delay }),
+		};
+	};
+	if (
+		CANCEL_PATTERN.test(message) ||
+		(typeof record?.name === "string" && CANCEL_PATTERN.test(record.name)) ||
+		(typeof record?.code === "string" && /^(?:ABORT_ERR|ERR_ABORTED|ERR_CANCELED)$/i.test(record.code))
+	)
+		return permanent("cancelled");
+	if (status === 401 || status === 403 || AUTH_PATTERN.test(text)) return permanent("auth");
+	if (status === 402 || NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(text)) return permanent("quota");
+	if (
+		/\b(?:CONTEXT|SUMMARY)_BUDGET_EXCEEDED\b/i.test(text) ||
+		status === 413 ||
+		isContextOverflowMessage(text, provider)
+	)
+		return permanent("context");
+	if (/^Server requested .*?retry delay \(max:/i.test(message)) return permanent("rate_limit");
+	if (status === 408 || status === 504) return transient("timeout");
+	if (status === 429) return transient("rate_limit");
+	if (status === 409 || (status !== undefined && status >= 500)) return transient("server");
+	if (status !== undefined && status >= 400) return permanent("invalid");
+	if (TIMEOUT_PATTERN.test(text)) return transient("timeout");
+	if (RATE_LIMIT_PATTERN.test(text)) return transient("rate_limit");
+	if (NETWORK_PATTERN.test(text)) return transient("network");
+	if (RETRYABLE_PROVIDER_ERROR_PATTERN.test(text)) return transient("server");
+	return permanent("unknown");
+}
 
 /**
  * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
@@ -142,6 +244,8 @@ export interface RetryPolicy {
 	baseDelayMs: number;
 	/** Optional cap for agent-level retry delays in ms. Defaults to 60 seconds. */
 	maxAgentDelayMs?: number;
+	/** Optional cap for a provider's requested backoff (zero disables this cap, not the agent cap). */
+	maxProviderDelayMs?: number;
 }
 
 export const DEFAULT_MAX_AGENT_RETRY_DELAY_MS = 60_000;
@@ -179,15 +283,15 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 			reject(new RetrySleepAbortError());
 			return;
 		}
-		const timeout = setTimeout(resolve, ms);
-		signal?.addEventListener(
-			"abort",
-			() => {
-				clearTimeout(timeout);
-				reject(new RetrySleepAbortError());
-			},
-			{ once: true },
-		);
+		const onAbort = () => {
+			clearTimeout(timeout);
+			reject(new RetrySleepAbortError());
+		};
+		const timeout = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
 
@@ -219,6 +323,7 @@ export async function retryAssistantCall(
 
 	let attempt = 0;
 	let lastRetry: { attempt: number; errorMessage: string } | undefined;
+	signal?.throwIfAborted();
 	for (;;) {
 		const response = await produce();
 
@@ -235,20 +340,27 @@ export async function retryAssistantCall(
 		}
 
 		// Non-retryable, or budget exhausted: return the final error message.
-		if (attempt >= maxAttempts || !isRetryableAssistantError(response)) {
+		const serverDelay = response.providerFailure?.retryAfterMs;
+		if (
+			attempt >= maxAttempts ||
+			!isRetryableAssistantError(response) ||
+			!canWaitForProviderRetry(serverDelay, policy)
+		) {
 			if (lastRetry) await callbacks?.onRetryFinished?.(false, lastRetry.attempt, response.errorMessage);
 			return response;
 		}
 
 		attempt++;
 		lastRetry = { attempt, errorMessage: response.errorMessage || "Unknown error" };
-		const delayMs = retryDelayMs(policy!, attempt);
+		const delayMs = Math.max(retryDelayMs(policy!, attempt), serverDelay ?? 0);
 		await callbacks?.onRetryScheduled?.(attempt, maxAttempts, delayMs, lastRetry.errorMessage);
 
 		// Normalize aborts during retry backoff to the same AssistantMessage shape as
 		// provider stream aborts, so callers do not need to care when cancellation happened.
 		try {
 			await sleep(delayMs, signal);
+			await callbacks?.onRetryAttemptStart?.();
+			if (signal?.aborted) throw new RetrySleepAbortError();
 		} catch (error) {
 			await callbacks?.onRetryFinished?.(false, attempt, lastRetry.errorMessage);
 			if (error instanceof RetrySleepAbortError) {
@@ -257,7 +369,6 @@ export async function retryAssistantCall(
 			}
 			throw error;
 		}
-		await callbacks?.onRetryAttemptStart?.();
 	}
 }
 
@@ -271,8 +382,21 @@ export async function retryAssistantCall(
  * before restarting the assistant turn.
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error" || !message.errorMessage) return false;
-	const errorMessage = message.errorMessage;
-	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
-	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
+	return (
+		message.stopReason === "error" &&
+		(message.providerFailure?.kind !== "unknown" && message.providerFailure
+			? message.providerFailure
+			: classifyProviderFailure(message.errorMessage, message.provider)
+		).retryable
+	);
+}
+
+export function canWaitForProviderRetry(
+	serverDelay: number | undefined,
+	policy?: Pick<RetryPolicy, "maxAgentDelayMs" | "maxProviderDelayMs">,
+): boolean {
+	if (serverDelay === undefined) return true;
+	const agentCap = policy?.maxAgentDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
+	const providerCap = policy?.maxProviderDelayMs ?? DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
+	return serverDelay <= agentCap && (providerCap === 0 || serverDelay <= providerCap);
 }

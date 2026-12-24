@@ -1,5 +1,6 @@
 import { useApp } from "../store";
 import type { ChatActivity } from "../../../shared/ipc";
+import { needsYou } from "../../../shared/needs-you";
 import clsx from "clsx";
 import { AlertCircle } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -235,15 +236,7 @@ export function PresenceCapsule({
   const customAvatar = config.avatar?.startsWith("data:image/png;base64,");
   const unarchived = tasks.filter((t) => t.archivedAt === undefined);
   const runningTasks = unarchived.filter((t) => t.status === "running");
-  const attentionTasks = unarchived.filter(
-    (t) =>
-      t.status === "blocked" ||
-      t.status === "pending_approval" ||
-      t.status === "needs_gate" ||
-      t.status === "needs_answer" ||
-      t.status === "interrupted" ||
-      t.status === "failed",
-  );
+  const attentionTasks = unarchived.filter((t) => needsYou(t.status));
 
   const isMainActive = activity !== "idle";
   const hasBackgroundWork = runningTasks.length > 0;

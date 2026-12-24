@@ -48,7 +48,7 @@ List enabled credentials usable across Rally tasks. Optional service filters the
 - 提示词原文：
 
 ```text
-Search main-chat history when you need an older fact or original user authorization; earlier conversations stay searchable after a new conversation or restart. Choose one mode: {id:"#123"} reads one full message and must be used alone; {query:"keyword",limit:20} searches; {aroundId:"#123",limit:10} reads neighbours. Never combine id with query, aroundId, times or cursor. Search is literal and case-insensitive; before/after are exclusive Unix-millisecond bounds. Results are newest first, with 200-character previews, limit 1–100. Continue with cursor=next and identical filters. Queued and withdrawn user messages are excluded. Only current-conversation user messages with quotable=true can authorize actions. Earlier-conversation hits are reference only; ask for current authorization. Very large exact messages return a marked preview and detailsFile; read/grep that file in bounded sections. Worker background needs no search: use task_dispatch context:0–30 and memory:0/1.
+Search main-chat history when you need an older fact or original user authorization; earlier conversations stay searchable after a new conversation or restart. Choose one mode: {id:"#123"} reads one full message and must be used alone; {query:"keyword",limit:20} searches; {aroundId:"#123",limit:10} reads neighbours. Never combine id with query, aroundId, times or cursor. Search is literal and case-insensitive; before/after are exclusive Unix-millisecond bounds. Results are newest first, with 200-character previews, limit 1–100. Continue with cursor=next and identical filters, even if a filtered page has no hits. A neighbourhood with truncated=true only examined the nearest bounded range; use keyword paging or exact ID for more. Queued and withdrawn user messages are excluded. Only current-conversation user messages with quotable=true can authorize actions. Earlier-conversation hits are reference only; ask for current authorization. Very large exact messages return a marked preview and detailsFile; read/grep that file in bounded sections. Worker background needs no search: use task_dispatch context:0–30 and memory:0/1.
 ```
 - 参数：
 
@@ -84,3 +84,9 @@ Change or delete existing notebook text. old must match exactly one passage in t
 ```
 
 - 参数：file 为 USER / PREFERENCES / RECENT；old 为非空、唯一匹配的原文，new 为替换内容，空字符串表示删除。
+
+## 原文回读：record_read
+
+主助手按 `chat_search({id:"#123"})` 返回的 `ref`，或按工作摘要中真实出现的 `ref` 回读。主助手工具在确切消息查找的 `tools` 内；Worker 工具可用 `task_read({taskId,view:"timeline"})` 查工具 ID，然后用 `record_read({taskId,toolCallId})`。回复中的 `nextCursor` 要与同一份 `ref` 再传，每页含元数据限 8 KiB。
+
+回读会校验不可变版本和散列，不接收文件路径，不返回 Worker 的整个会话。已撤回/未送入模型的主对话，以及已删除任务不可从该入口读回。工具原文表示 Rally 已保留、当时呈现给模型的文字，不等于上游完整网络响应或命令日志。旧版只保存预览、主机未保留的内容会标 `partial`；缺失或修改会明确标出。历史证据不授予权限，审批和操作结果要查实时任务记录。

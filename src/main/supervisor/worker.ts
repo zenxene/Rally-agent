@@ -1,6 +1,7 @@
 // One Pi session per task (docs 04 §4). The worker only talks to the supervisor through tools;
 // every tool event is translated into task facts (changed files, usage) on the way through.
 
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentBrowserService } from "../agent-browser/service.ts";
 import { createBrowserTools } from "./browser-tools.ts";
@@ -10,6 +11,7 @@ import { join } from "node:path";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	type ExtensionFactory,
 	createFindToolDefinition,
 	createGrepToolDefinition,
 	createLsToolDefinition,
@@ -17,7 +19,7 @@ import {
 	type ToolDefinition,
 } from "@rally/coding-agent";
 import type { Static, TSchema } from "typebox";
-import { getSupportedThinkingLevels, type AssistantMessage } from "@rally/ai";
+import { classifyProviderFailure, getSupportedThinkingLevels, type AssistantMessage } from "@rally/ai";
 import { ExternalWorkerSession, type ExternalExecutor, type ExternalToolUpdate } from "./external-worker-session.ts";
 import type { RoleWorkerStore } from "../role-worker-store.ts";
 import type { RoleWorkerProfile } from "../../shared/role-workers.ts";
@@ -37,7 +39,7 @@ import { McpStore } from "../mcp-store.ts";
 import type { QqMailConnection } from "../qqmail-connection.ts";
 import type { FeishuConnection } from "../feishu-connection.ts";
 import { workerMcpExtensions } from "./mcp.ts";
-import type { TaskStore } from "./task-store.ts";
+import { verificationSummary, type TaskStore } from "./task-store.ts";
 import type { GateService } from "./gates.ts";
 import type { AuditLog } from "./audit.ts";
 import { createVersionedFileTools, FileVersions } from "./file-versions.ts";
@@ -112,6 +114,7 @@ interface WorkerState {
 	streaming: boolean;
 	lastText: string;
 	messageSequence: number;
+	modelError?: { message: string; kind: ReturnType<typeof classifyProviderFailure>["kind"] };
 	message?: AssistantMessageView;
 	toolCalls: number;
 	priced: boolean;
@@ -202,6 +205,13 @@ export class WorkerManager {
 		opening.controller.signal.throwIfAborted();
 		const role = task.roleId ? this.options.roleWorkers?.get(task.roleId) : undefined;
 		if (task.roleId && !role) throw new WorkerError("ROLE_NOT_FOUND", `找不到角色 ${task.roleId}`);
+		if (run.inactivityPausedAt !== undefined || run.n > 1) {
+			const uncertain = store.operations.reconcile(task);
+			if (uncertain.length || (run.inactivityPausedAt !== undefined && role?.executor && role.executor !== "rally")) {
+				store.pauseForVerification(task, run, uncertain.length ? verificationSummary(uncertain) : "外部 CLI 的操作不可核实，请先检查进度再明确续接。");
+				return;
+			}
+		}
 		if (role?.executor && role.executor !== "rally") {
 			await this.startExternal(task, run, opening, role, role.executor);
 			return;
@@ -222,8 +232,13 @@ export class WorkerManager {
 		const providers = this.options.toolProviders, resources = this.options.resources;
 		const browserFiles = resources ? { store: resources,
 			allowedIds: () => [...task.quotes, ...task.inputs.flatMap(input => input.quotes ?? [])].flatMap(quote => quote.attachments?.map(ref => ref.id) ?? [])
-				.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.timeline(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
+				.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.attachedTools(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
 			publish: (id: string, refs: ResourceRef[]) => this.publish(task, run, id, refs) } : undefined;
+		// Bound to these host-owned definitions, never to a tool's description,
+		// request method, MCP annotations or a model-supplied read-only flag.
+		const observations = new Set<ToolDefinition>();
+		const observation = (tool: ToolDefinition) => { observations.add(tool); return tool; };
+		const observeExtension = (extension: ExtensionFactory): ExtensionFactory => api => extension({ ...api, registerTool: tool => api.registerTool(this.observeTool(task, run, tool)) });
 		const { session } = await createRoleSession({
 			// Completed tasks may still finish their final sentence; inactivity alone stops that request.
 			canRun: () => !this.disposed && this.options.canRun?.() !== false,
@@ -241,13 +256,14 @@ export class WorkerManager {
 			extensions: [...mcp.extensions, ...(this.options.resources ? [resourceTools({ store: this.options.resources, owner: `task:${task.id}`, cwd: () => task.cwd,
 				roots: () => [task.cwd, task.outputDir], active: networkHost.isActive,
 				allowedIds: () => [...task.quotes, ...task.inputs.flatMap(input => input.quotes ?? [])].flatMap(quote => quote.attachments?.map(ref => ref.id) ?? [])
-					.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.timeline(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
-				publish: (id, refs) => this.publish(task, run, id, refs) })] : [])],
+					.concat(task.inputs.flatMap(input => input.attachments?.map(ref => ref.id) ?? []), [task.id, ...task.dependsOn].flatMap(id => store.attachedTools(id).flatMap(call => call.attachments?.map(ref => ref.id) ?? []))),
+				publish: (id, refs) => this.publish(task, run, id, refs) })] : [])].map(observeExtension),
 			extensionTools: [...mcp.extensionTools, ...(this.options.resources ? ["resource_publish"] : [])],
 			tools: [],
 			customTools: [...this.options.createTools(task), ...buildTools(task, versions, (path) => this.assertWritable(task, run, path), this.options.processes),
 				...(this.options.credentials ? [createCredentialListTool(this.options.credentials)] : []),
-				...(this.options.agentBrowser ? createBrowserTools(this.options.agentBrowser, task, run, this.options.gates, browserFiles) : []),
+				...(this.options.agentBrowser ? createBrowserTools(this.options.agentBrowser, task, run, this.options.gates, browserFiles)
+					.map(tool => tool.name === "browser_snapshot" || tool.name === "browser_screenshot" ? observation(tool) : tool) : []),
 				...createQqMailTools(this.options.qqMail, { task, run, gates: this.options.gates, audit: this.options.audit, store, permissions: new McpStore(paths.agentDir) }),
 				...(this.options.ssh && this.options.sshSessions ? createSshTools(this.options.ssh, this.options.sshSessions, { task, run, gates: this.options.gates, audit: this.options.audit, store, permissions: new McpStore(paths.agentDir) }) : []),
 				...createJobTools(this.options.jobs, task, run),
@@ -255,13 +271,13 @@ export class WorkerManager {
 				headless(createFileDeleteTool({ task, run, store, versions, gates: this.options.gates, isActive: networkHost.isActive })),
 				createGitTool({ task, run, store, gates: this.options.gates, audit: this.options.audit, isActive: networkHost.isActive }, managedGitRunner(this.options.processes, task.id)),
 				createGithubTool({ task, run, store, audit: this.options.audit, isActive: networkHost.isActive }, managedGithubRunner(this.options.processes, task.id)),
-				createFetchPageTool(this.options.network, networkHost),
-				...createWorldTools(this.options.network, networkHost),
+				observation(createFetchPageTool(this.options.network, networkHost)),
+				...createWorldTools(this.options.network, networkHost).map(observation),
 				createHttpRequestTool(this.options.network, networkHost, this.options.credentials),
-				...(providers ? [createWebSearchTool(providers, networkHost)] : []),
+				...(providers ? [observation(createWebSearchTool(providers, networkHost))] : []),
 				...(providers && resources ? [createWorkerImageTool({ providers, store: resources, owner: `task:${task.id}`,
 					active: networkHost.isActive, publish: (id, refs) => this.publish(task, run, id, refs) }, networkHost)] : []),
-			].map((tool) => this.guardTool(task, run, tool)),
+			].map(tool => this.guardTool(task, run, tool, observations.has(tool))),
 		});
 		if (this.disposed || this.options.canRun?.() === false || task.ended || run.endedAt || opening.controller.signal.aborted) {
 			await closeRoleSession(session);
@@ -345,13 +361,19 @@ export class WorkerManager {
 		const resumed = run.inactivityPausedAt !== undefined;
 		this.workers.set(task.id, worker);
 		this.opening.delete(task.id);
-		if (resumed) store.setInactivityPause(task.id, undefined);
+		if (resumed) {
+			if (store.operations.list(task.id).some(op => op.runId === run.id && op.signature && (op.state === "succeeded" || op.state === "failed"))) run.verifyOnly = true;
+			store.setInactivityPause(task.id, undefined);
+		}
 		this.options.onBusyChange();
 
 		store.inheritResources(task.id, this.upstreams(task).flatMap(upstream => upstream.runs.at(-1)?.lastReport?.attachments ?? []));
 		const pending = task.inputs.filter((input) => !input.deliveredAt);
-		const recovery = resumed ? "The host paused this run after 72 hours without user messages. The user has returned. Continue the original task from its saved progress. Background jobs, local services and browser windows were stopped. Check current files and external results before retrying interrupted actions; do not blindly repeat side effects." : undefined;
-		const message = [instructions, recovery, assignmentMessage(task, run, this.upstreams(task)), ...pending.map(inputBlock)].filter(Boolean).join("\n\n");
+		const recovery = resumed ? "The host paused this run after 72 hours without user messages. The user has returned. Continue the original task from its saved progress. Background jobs, local services and browser windows were stopped. Check current files and external results before retrying interrupted actions; do not blindly repeat side effects."
+			+ (run.verifyOnly ? " This automatic continuation is limited to verification and reporting. Ask the user to explicitly resume before any new changes." : "") : undefined;
+		const recent = run.n > 1 || resumed ? store.operations.list(task.id).filter(op => op.signature).slice(-12) : [];
+		const checkpoint = recent.length ? "Host operation receipts (do not repeat completed actions; verify unknowns): " + recent.map(op => op.tool + ":" + op.state + " (" + op.id + ")").join(", ") : undefined;
+		const message = [instructions, recovery, checkpoint, assignmentMessage(task, run, this.upstreams(task)), ...pending.map(inputBlock)].filter(Boolean).join("\n\n");
 		void this.sendMessage(worker, message, [...task.quotes, ...pending.flatMap(input => input.quotes ?? [])], pending.map(input => input.id)).catch((error: unknown) => this.fail(worker, error));
 	}
 
@@ -436,6 +458,10 @@ export class WorkerManager {
 		for (const worker of this.workers.values()) {
 			const task = this.options.store.get(worker.taskId); const run = task?.runs.find(run => run.id === worker.runId);
 			if (!task || task.ended || !run || run.endedAt || worker.disposed || !worker.streaming || worker.jobExempt || this.now() - worker.lastActivity < STALL_MS) continue;
+			if (worker.kind === "external" || this.options.store.operations.list(task.id).some(op => op.signature && (op.state === "unknown" || op.state === "running"))) {
+				this.options.store.pauseForVerification(task, run, "无活动且操作可能已发出；已停止本轮，不会重放。请先核实外部或文件的实际结果。");
+				void this.disposeWorker(worker); continue;
+			}
 			if (run.stallRetries) {
 				this.options.store.failStalled(task.id, run.id, worker.recovering ? "worker 连续 10 分钟无事件，且中止等待再次超过 10 分钟；未启动重叠重试。" : "worker 自动重试后再次连续 10 分钟无事件。");
 				void this.disposeWorker(worker); continue;
@@ -452,9 +478,15 @@ export class WorkerManager {
 			await worker.session.abort();
 			const task = this.options.store.get(worker.taskId); const run = task?.runs.find(run => run.id === worker.runId);
 			if (this.disposed || this.options.canRun?.() === false || worker.disposed || !task || task.ended || !run || run.endedAt) return;
+			const unresolved = this.options.store.operations.reconcile(task);
+			if (unresolved.length) {
+				this.options.store.pauseForVerification(task, run, verificationSummary(unresolved)); void this.disposeWorker(worker); return;
+			}
 			this.finishMessage(worker); this.interruptTools(worker);
 			worker.nudged = false; worker.reportedThisTurn = false; worker.reportedState = undefined;
-			this.options.store.nudge(task.id, STALL_TEXT);
+			const receipts = this.options.store.operations.list(task.id).filter(op => op.runId === run.id && op.signature && (op.state === "succeeded" || op.state === "failed"));
+			if (receipts.length) run.verifyOnly = true; // persisted with the nudge below
+			this.options.store.nudge(task.id, STALL_TEXT + (receipts.length ? "\n已确认工具回执：" + receipts.slice(-12).map(op => op.tool + ":" + op.state + " (" + op.id + ")").join("、") + "。自动恢复只允许核对和汇报；不要重复之前的改动。需要新的写操作请请求明确续接。" : ""));
 			const pending = task.inputs.filter(input => !input.deliveredAt);
 			worker.recovering = false; worker.lastActivity = this.now(); worker.streaming = true;
 			void this.sendMessage(worker, pending.map(inputBlock).join("\n\n"), pending.flatMap(input => input.quotes ?? []), pending.map(input => input.id)).catch(error => this.fail(worker, error));
@@ -485,7 +517,11 @@ export class WorkerManager {
 		};
 		if (!active()) return;
 		worker.lastText = "";
-		const reason = await worker.session.prompt(typeof content === "string" ? [{ type: "text", text: content }] : content);
+		const dispatchedTask = store.get(worker.taskId)!;
+		const run = dispatchedTask.runs.find(r => r.id === worker.runId)!;
+		// The CLI may perform effects before emitting its first visible tool update.
+		const reason = await store.operations.execute(dispatchedTask, run, randomUUID(), "external_cli", inputIds,
+			() => worker.session.prompt(typeof content === "string" ? [{ type: "text", text: content }] : content), result => result !== "end_turn" || !worker.lastText.trim() || /^RALLY_STATUS:[ \t]*failed[ \t]*(?:\r?\n|$)/im.test(worker.lastText));
 		if (!active()) return;
 		this.finishMessage(worker);
 		this.interruptTools(worker);
@@ -501,9 +537,9 @@ export class WorkerManager {
 		const state = match?.[1].toLowerCase();
 		const summary = worker.lastText.trim().slice(match ? match.index + match[0].length : 0).trim();
 		if (reason !== "end_turn") {
-			this.options.report(task, worker.runId, "failed", `外部任务未正常完成（${reason}）${summary ? `：${truncate(summary, 3000)}` : ""}`);
+			store.pauseForVerification(task, run, "外部任务未正常完成（" + reason + "），操作结果未知，不会自动重试。");
 		} else if (state === "failed") {
-			this.options.report(task, worker.runId, "failed", truncate(summary || "外部 worker 汇报失败", 4000));
+			store.pauseForVerification(task, run, "外部 worker 汇报未完成，但可能已产生更改。请先核实：" + truncate(summary, 3000));
 		} else if (state === "blocked") {
 			this.options.report(task, worker.runId, "blocked", truncate(summary || "外部 worker 汇报受阻", 4000), summary ? truncate(summary, 2000) : undefined);
 			worker.streaming = false;
@@ -518,10 +554,7 @@ export class WorkerManager {
 			// or a turn that ended without any answer.
 			this.options.report(task, worker.runId, "ready", truncate(worker.lastText.trim(), 4000));
 		} else {
-			this.options.report(task, worker.runId, "blocked", "外部任务正常结束，但没有返回结果说明");
-			worker.streaming = false;
-			this.options.onBusyChange();
-			return;
+			store.pauseForVerification(task, run, "外部任务没有返回结果说明，请先核实实际效果。");
 		}
 		await this.disposeWorker(worker);
 	}
@@ -543,7 +576,7 @@ export class WorkerManager {
 		worker.lastActivity = this.now();
 		const { store } = this.options;
 		const id = `${worker.toolPrefix}${update.id}`;
-		const previous = store.timeline(worker.taskId).find(call => call.id === id);
+		const previous = store.tool(worker.taskId, id);
 		const status = update.status ?? previous?.status ?? "running";
 		const finished = status === "ok" || status === "error";
 		store.recordTool(worker.taskId, {
@@ -563,7 +596,7 @@ export class WorkerManager {
 	}
 
 	private publish(task: Task, run: TaskRun, toolCallId: string, refs: ResourceRef[]): void {
-		const call = this.options.store.timeline(task.id).find(call => call.id === `${run.id}:${toolCallId}`);
+		const call = this.options.store.tool(task.id, `${run.id}:${toolCallId}`);
 		if (!call) return; // A nested MCP call is attached to its visible parent instead.
 		this.options.resources?.().retain(`task:${task.id}`, refs.map(ref => ref.id));
 		this.options.store.recordTool(task.id, { ...call, attachments: [...new Map([...(call.attachments ?? []), ...refs].map(ref => [ref.id, ref])).values()] });
@@ -571,12 +604,7 @@ export class WorkerManager {
 
 	/** A paused run reuses its ID, so new messages must follow its persisted sequence. */
 	private messageSequence(taskId: string, runId: string): number {
-		const prefix = `${runId}:assistant:`;
-		let sequence = 0;
-		for (const message of this.options.store.assistantMessages(taskId)) {
-			if (message.id.startsWith(prefix)) sequence = Math.max(sequence, Number(message.id.slice(prefix.length)) || 0);
-		}
-		return sequence;
+		return this.options.store.lastMessageSequence(taskId, runId);
 	}
 
 	private now(): number { return this.options.watchdogNow?.() ?? performance.now(); }
@@ -584,7 +612,44 @@ export class WorkerManager {
 		if (!this.watchdogTimer) { this.watchdogTimer = setInterval(() => { try { this.checkStalled(); } catch (error) { console.error("Worker watchdog failed", error); } }, 1000); this.watchdogTimer.unref(); }
 	}
 
-	private guardTool(task: Task, run: TaskRun, tool: ToolDefinition): ToolDefinition {
+	/** Wrap the invocation, not the UI event: direct calls, dynamically registered MCP
+	 * tools, and nested codemode calls all execute the registered definition. */
+	private observeTool<P extends TSchema, D, S>(task: Task, run: TaskRun, tool: ToolDefinition<P, D, S>, hostObservation = false): ToolDefinition<P, D, S> {
+		return { ...tool, execute: async (id, params, signal, update, ctx) => {
+			signal?.throwIfAborted();
+			if (this.disposed || this.options.canRun?.() === false || task.ended || run.endedAt) throw new WorkerError("TASK_ENDED", "任务或运行已停止");
+			if (tool.name === "task_report") {
+				const unknown = this.options.store.operations.list(task.id).filter(op => op.signature && (op.state === "unknown" || op.state === "running"));
+				if (unknown.length) throw new WorkerError("RESULT_UNKNOWN", verificationSummary(unknown));
+				return tool.execute(id, params, signal, update, ctx);
+			}
+			try {
+				return await this.options.store.operations.execute(task, run, id, tool.name, params,
+					() => tool.execute(id, params, signal, update, ctx), result => result.isError === true, hostObservation);
+			} finally {
+				const ops = this.options.store.operations;
+				if (!this.disposed && this.options.canRun?.() !== false && ops.unresolved(task).length && !task.ended && !run.endedAt) {
+					try { ops.reconcile(task); }
+					finally {
+						const uncertain = ops.unresolved(task);
+						if (uncertain.length) {
+							try { this.options.store.pauseForVerification(task, run, verificationSummary(uncertain)); }
+							finally {
+								const owner = this.workers.get(task.id);
+								if (owner?.runId === run.id) void this.disposeWorker(owner);
+							}
+						} else {
+							// Positive independent receipt rescued a failed ACK append. The model
+							// may have seen an error: don't let a fresh call ID repeat the action.
+							run.recoveryFence = true;
+						}
+					}
+				}
+			}
+		} };
+	}
+
+	private guardTool(task: Task, run: TaskRun, tool: ToolDefinition, hostObservation = false): ToolDefinition {
 		return { ...tool, execute: async (id, params, signal, onUpdate, ctx) => {
 			if (this.disposed || this.options.canRun?.() === false || task.ended || run.endedAt) throw new WorkerError("TASK_ENDED", "任务或运行已暂停或结束，不能再调用工具");
 			let input = params;
@@ -594,18 +659,20 @@ export class WorkerManager {
 				this.assertWritable(task, run, path);
 				input = { ...params, path };
 			}
-			const access = toolAccess(task, run, tool.name, id, input);
-			// Shell may fail after touching files; record the attempt without inferring its effects.
-			if (access?.kind === "shell") this.options.store.recordAccess(task.id, access);
-			const result = await tool.execute(id, input, signal, onUpdate, ctx);
-			if (tool.name === "service_start" && result.details && typeof result.details === "object" && "serviceId" in result.details && typeof result.details.serviceId === "string") {
-				this.options.store.recordAccess(task.id, { runId: run.id, toolCallId: id, tool: tool.name, at: Date.now(), kind: "service", target: result.details.serviceId });
-			}
-			if (access?.kind === "shell" && result.details && typeof result.details === "object" && "jobId" in result.details && typeof result.details.jobId === "string") {
-				this.options.store.recordAccess(task.id, { ...access, kind: "job", target: result.details.jobId });
-			}
-			if (!result.isError && access && access.kind !== "shell") this.options.store.recordAccess(task.id, access);
-			return result;
+			return this.observeTool(task, run, { ...tool, execute: async () => {
+				const access = toolAccess(task, run, tool.name, id, input);
+				// Shell may fail after touching files; record the attempt without inferring its effects.
+				if (access?.kind === "shell") this.options.store.recordAccess(task.id, access);
+				const result = await tool.execute(id, input, signal, onUpdate, ctx);
+				if (tool.name === "service_start" && result.details && typeof result.details === "object" && "serviceId" in result.details && typeof result.details.serviceId === "string") {
+					this.options.store.recordAccess(task.id, { runId: run.id, toolCallId: id, tool: tool.name, at: Date.now(), kind: "service", target: result.details.serviceId });
+				}
+				if (access?.kind === "shell" && result.details && typeof result.details === "object" && "jobId" in result.details && typeof result.details.jobId === "string") {
+					this.options.store.recordAccess(task.id, { ...access, kind: "job", target: result.details.jobId });
+				}
+				if (!result.isError && access && access.kind !== "shell") this.options.store.recordAccess(task.id, access);
+				return result;
+			} }, hostObservation).execute(id, input, signal, onUpdate, ctx);
 		} };
 	}
 
@@ -678,7 +745,10 @@ export class WorkerManager {
 					this.updateMessage(worker, event.message);
 					this.finishMessage(worker);
 					this.countUsage(worker, event.message);
-					if (event.message.stopReason === "error") this.fail(worker, event.message.errorMessage ?? "模型调用失败");
+					worker.modelError = event.message.stopReason === "error" ? {
+						message: event.message.errorMessage ?? "模型调用失败",
+						kind: event.message.providerFailure?.kind ?? classifyProviderFailure(event.message.errorMessage, event.message.provider).kind,
+					} : undefined;
 				}
 				return;
 			case "tool_execution_start":
@@ -686,19 +756,21 @@ export class WorkerManager {
 				return;
 			case "tool_execution_end":
 				{
-					const call = this.options.store.timeline(worker.taskId).find((item) => item.id === `${worker.runId}:${event.toolCallId}`);
-					if (call) this.options.store.recordTool(worker.taskId, { ...call, status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result) });
+					const call = this.options.store.tool(worker.taskId, `${worker.runId}:${event.toolCallId}`);
+					if (call) this.options.store.recordTool(worker.taskId, { ...call, status: event.isError ? "error" : "ok", endedAt: Date.now(), output: toolOutput(event.result), evidence: this.options.store.captureToolEvidence(event.result) });
 				}
 				this.finishTool(worker);
 				return;
 			case "agent_end":
 				if (worker.recovering) return;
+				if (this.options.store.get(worker.taskId)?.ended) { this.turnEnded(worker); return; }
 				if (event.willRetry) return;
 				this.finishMessage(worker);
-				this.turnEnded(worker);
+				if (!worker.modelError) this.turnEnded(worker);
 				return;
 			case "agent_settled":
 				if (worker.recovering) return;
+				if (worker.modelError) { this.fail(worker, worker.modelError.message, worker.modelError.kind); return; }
 				worker.streaming = false;
 				this.options.onBusyChange();
 				return;
@@ -758,7 +830,12 @@ export class WorkerManager {
 			this.disposeWorker(worker);
 			return;
 		}
-		const last = task.runs.find((run) => run.id === worker.runId)?.lastReport;
+		const run = task.runs.find(r => r.id === worker.runId)!;
+		const unknown = this.options.store.operations.unresolved(task);
+		if (unknown.length) {
+			this.options.store.pauseForVerification(task, run, verificationSummary(unknown)); void this.disposeWorker(worker); return;
+		}
+		const last = run.lastReport;
 		const reportedNow = worker.reportedThisTurn;
 		worker.reportedThisTurn = false;
 		// Keep the slot until agent_settled; waking here would nest a model turn.
@@ -777,12 +854,14 @@ export class WorkerManager {
 		this.options.store.nudge(worker.taskId, NUDGE_TEXT);
 	}
 
-	private fail(worker: Worker, error: unknown): void {
+	private fail(worker: Worker, error: unknown, kind?: ReturnType<typeof classifyProviderFailure>["kind"]): void {
 		if (worker.disposed || worker.recovering || this.options.canRun?.() === false) return;
 		const message = error instanceof Error ? error.message : String(error);
 		const task = this.options.store.get(worker.taskId);
-		if (!task || task.ended) return;
-		this.options.report(task, worker.runId, "failed", `模型调用失败：${truncate(message, 4000)}`);
+		if (!task || task.ended) { void this.disposeWorker(worker); return; }
+		const uncertain = this.options.store.operations.list(task.id).filter(op => op.signature && (op.state === "running" || op.state === "unknown"));
+		if (uncertain.length) this.options.store.pauseForVerification(task, task.runs.find(r => r.id === worker.runId)!, verificationSummary(uncertain));
+		else this.options.report(task, worker.runId, "failed", `模型调用失败（${kind ?? classifyProviderFailure(error).kind}）：${truncate(message, 4000)}`);
 		this.disposeWorker(worker);
 	}
 
@@ -808,11 +887,9 @@ export class WorkerManager {
 	}
 
 	private interruptTools(worker: Worker): void {
-		for (const call of this.options.store.timeline(worker.taskId)) {
-			if (call.runId === worker.runId && call.endedAt === undefined && (call.status === "running" || call.status === "interrupted")) {
-				try { this.options.store.recordTool(worker.taskId, { ...call, status: "interrupted", endedAt: Date.now() }); }
+		for (const call of this.options.store.unclosedTools(worker.taskId, worker.runId)) {
+			try { this.options.store.recordTool(worker.taskId, { ...call, status: "interrupted", endedAt: Date.now() }); }
 				catch (error) { this.closeErrors.push(error); }
-			}
 		}
 	}
 

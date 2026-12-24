@@ -33,6 +33,28 @@ test("cache resumes the exact cursor with applied messages; never crosses server
   assert.equal(new CloudMirror("http://server:4711", "instance-b").restore(mirror.encode()), false);
 });
 
+test("detached chat updates cannot rewind the archived cursor or lose pinned inbox rows", () => {
+  const mirror = create();
+  const line = n => ({ id: `#${n}`, at: n, role: "system", streaming: false, text: `line ${n}` });
+  const lines = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => line(from + i));
+  const queued = { ...line(2), role: "user", delivery: { status: "queued" } };
+  const initial = [queued, ...lines(441, 600)];
+  mirror.remember(C.chatState, { ...chat, messages: initial, historyBefore: 441 });
+  const notify = (seq, messages) => mirror.apply({
+    epoch: snapshot.epoch, seq,
+    events: messages.map(message => ({ channel: E.chat, data: { type: "message", message } })),
+  });
+  const detachedPending = { ...line(3), role: "user", delivery: { status: "failed", notStarted: true } };
+  notify(11, [line(7), detachedPending]);
+  assert.equal(mirror.read(C.chatState).historyBefore, 441);
+  assert.deepEqual(mirror.read(C.chatState).messages, [queued, detachedPending, ...lines(441, 600)]);
+  notify(12, lines(601, 759));
+  assert.equal(mirror.read(C.chatState).historyBefore, 600);
+  notify(13, [line(760)]);
+  assert.deepEqual(mirror.read(C.chatState).messages, [queued, detachedPending, ...lines(601, 760)]);
+  assert.equal(mirror.read(C.chatState).historyBefore, 601);
+});
+
 test("conversation reset, removed tasks and changed identity replace stale cached values", () => {
   const mirror = create();
   mirror.remember(C.tasksState, { ...board, tasks: [{ id: "T-1" }] });

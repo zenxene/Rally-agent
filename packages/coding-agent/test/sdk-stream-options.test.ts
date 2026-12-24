@@ -9,9 +9,11 @@ import {
 	normalizeContext,
 	type SimpleStreamOptions,
 } from "@rally/ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { streamSimple as streamOpenAI } from "@rally/ai/api/openai-completions";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
+import { estimateProviderInput, providerOutputLimit } from "../src/core/request-budget.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -220,6 +222,84 @@ describe("createAgentSession stream options", () => {
 			fixture.dispose();
 		}
 	});
+
+	it.each(["safe", "wire framing boundary", "late system text", "late schema", "late output limit"] as const)(
+		"checks actual OpenAI payload after extension rewrites: %s",
+		async (change) => {
+			const model = {
+				...createModel("openai-completions"), api: "openai-completions" as const,
+				contextWindow: 8192, maxTokens: 512, promptCache: { short: 300 },
+				cost: { input: 500, output: 500, cacheRead: 1, cacheWrite: 500 },
+			};
+			const settingsManager = SettingsManager.inMemory({
+				compaction: { enabled: false, reserveTokens: 256 }, cacheWarming: "idle", retry: { enabled: true },
+			});
+			const mutatePayload = vi.fn((payload: unknown) => {
+				if (change === "safe") return { ...(payload as object), user: "fixture-sentinel" };
+				if (change === "wire framing boundary") {
+					const outgoing = { ...(payload as object), user: "" };
+					const padding = model.contextWindow - model.maxTokens + 24 - estimateProviderInput(outgoing);
+					return { ...outgoing, user: "x".repeat(padding * 3) };
+				}
+				if (change === "late system text") {
+					// Extensions may edit the payload in place and return undefined.
+					const { messages } = payload as { messages: Array<{ role: string; content: string }> };
+					messages.push({ role: "system", content: "新增上下文".repeat(3000) });
+					return undefined;
+				}
+				if (change === "late schema") return {
+					...(payload as object),
+					tools: [{ type: "function", function: { name: "tool", parameters: { description: "schema ".repeat(5000) } } }],
+				};
+				return { ...(payload as object), max_completion_tokens: 12_000 };
+			});
+			const resourceLoader = new DefaultResourceLoader({
+				cwd, agentDir, settingsManager, extensionFactories: [api => {
+					api.on("before_provider_request", event => mutatePayload(event.payload));
+				}],
+			});
+			await resourceLoader.reload();
+			const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
+			await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "faux-only" }));
+			const modelRegistry = await createModelRegistry(authStorage, join(agentDir, "models.json"));
+			const captureFetch = vi.fn<typeof fetch>(async () => new Response(
+				'data: {"id":"local","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2000,"completion_tokens":1,"total_tokens":2001}}\n\ndata: [DONE]\n\n',
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			));
+			modelRegistry.registerProvider(model.provider, {
+				api: model.api,
+				streamSimple: (_requestModel, context, options) => streamOpenAI(model, context, { ...options, fetch: captureFetch }),
+			});
+			const { session } = await createAgentSession({
+				cwd, agentDir, model, resourceLoader, settingsManager, tools: [],
+				modelRuntime: getModelRuntime(modelRegistry), sessionManager: SessionManager.inMemory(cwd),
+			});
+			try {
+				await session.bindExtensions({});
+				await session.prompt("ordinary prompt");
+				expect(mutatePayload).toHaveBeenCalledTimes(1);
+				if (change === "safe" || change === "wire framing boundary") {
+					expect(captureFetch).toHaveBeenCalledTimes(1);
+					const wire = JSON.parse(String(captureFetch.mock.calls[0]?.[1]?.body));
+					if (change === "safe") expect(wire.user).toBe("fixture-sentinel");
+					else {
+						expect(providerOutputLimit(wire)).toBe(model.maxTokens - 24);
+						expect(estimateProviderInput(wire) + (providerOutputLimit(wire) ?? 0)).toBe(model.contextWindow);
+						expect(JSON.stringify(wire.messages)).toContain("ordinary prompt");
+					}
+					expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+					expect(session.cacheWarmingStatus?.state, JSON.stringify(session.cacheWarmingStatus)).toBe("scheduled");
+				} else {
+					expect(captureFetch).not.toHaveBeenCalled();
+					expect(session.messages.at(-1)).toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("CONTEXT_BUDGET_EXCEEDED") });
+					expect(session.cacheWarmingStatus).toEqual({ state: "inactive", reason: "waiting for first request" });
+				}
+			} finally {
+				session.dispose();
+				modelRegistry.unregisterProvider(model.provider);
+			}
+		},
+	);
 
 	it("forwards httpIdleTimeoutMs as timeoutMs for OpenAI Codex", async () => {
 		const options = await captureStreamOptions("openai-codex-responses", { httpIdleTimeoutMs: 1234 });

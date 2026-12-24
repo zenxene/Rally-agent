@@ -76,10 +76,13 @@ export function createFileDeleteTool(host: DeleteHost): ToolDefinition<typeof sc
 				assertActive(host, signal);
 				if (input.dryRun !== false) return outputResult(preview, host.store.detailsDirectory());
 				await assertReadVersions(plan, requested, host.versions, signal);
-				const created = host.store.access(host.task.id).filter((entry) => entry.kind === "fs_write" && entry.created);
+				const created: string[] = [];
+				for (const target of host.store.createdFiles(host.task.id)) {
+					try { created.push(canonicalTarget(target)); } catch { /* A missing or inaccessible path grants no exemption. */ }
+				}
 				const exempt = plan.nodes.every((node) => containsPath(output, node.path)) || plan.nodes.every((node) =>
 					node.kind === "file" && node.version && host.versions.isCreated(node.version)
-					&& created.some((entry) => { try { return samePath(canonicalTarget(entry.target), node.path); } catch { return false; } }));
+					&& created.some(path => samePath(path, node.path)));
 				if (!exempt) {
 					const decision = await host.gates.request(host.task, host.run.id, id, "file_delete", {
 						paths: [...plan.roots], recursive: input.recursive === true, dryRun: false,

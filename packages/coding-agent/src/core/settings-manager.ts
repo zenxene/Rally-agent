@@ -879,6 +879,12 @@ export class SettingsManager {
 		return this.getCompactionTokenSetting("keepRecentTokens", model);
 	}
 
+	getContinuityCompactionBudget(): { summary: number; index: number } | undefined {
+		const value = this.settings.compaction?.continuityBudget;
+		return value && Number.isSafeInteger(value.summary) && Number.isSafeInteger(value.index) &&
+			value.summary >= 256 && value.summary <= 8192 && value.index >= 64 && value.index <= 2048 ? { ...value } : undefined;
+	}
+
 	/** Resolve each token setting through model override, ordinary setting, then built-in default. */
 	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): {
 		enabled: boolean;

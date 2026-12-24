@@ -55,6 +55,7 @@ async function setup() {
 			case "/gbk": response.writeHead(200, { "Content-Type": "text/html" }).end(Buffer.concat([Buffer.from('<meta charset="gbk"><article><p>'), Buffer.from([0xd6, 0xd0, 0xce, 0xc4]), Buffer.from('</p></article>')])); break;
 			case "/binary": response.writeHead(200, { "Content-Type": "application/pdf" }).end("%PDF-1.0"); break;
 			case "/missing": response.writeHead(404).end("not found"); break;
+			case "/reply-lost": response.destroy(); break;
 			case "/hang": response.writeHead(200); response.write("waiting"); response.on("close", () => { hangClosed = true; }); break;
 			default: response.end("ok");
 		}
@@ -159,15 +160,20 @@ describe("Rally page and HTTP tools (offline local servers)", () => {
 		await vi.waitFor(() => expect(closed()).toBe(true)); expect(requests).toHaveLength(1);
 		await runner.dispose(); await expect(http({ method: "GET", url })).rejects.toThrow("NETWORK_CLOSED");
 	});
-	it("wires production main/worker tool boundaries, actual results and recovered access methods", async () => {
-		const fixture = await setup(); const { url, harness: original } = fixture;
+	async function production(original: Harness) {
 		const harness = await createHarness({ provider: "rally-network", models: [{ id: "main" }, { id: "worker" }] }); harnesses.push(harness);
 		const paths = resolveRallyPaths(join(original.tempDir, "production")); ensureRallyDirs(paths);
 		const supervisor = new Supervisor(paths, { emitChat: () => {}, emitTask: () => {} }); supervisors.push(supervisor);
 		await supervisor.models.save([{ id: "rally-network", name: "Offline", protocol: "messages", baseUrl: "http://localhost:0", apiKey: "faux-key", models: harness.models.map(model => defaultModel(model.id)) }]);
 		const runtime = await supervisor.models.whenReady(); runtime!.registerProvider("rally-network", { api: harness.faux.api, apiKey: "faux-key", baseUrl: "http://localhost:0", models: harness.models.map(model => ({ ...model, type: "chat" as const })) });
 		supervisor.models.setActive({ provider: "rally-network", model: "main", thinkingLevel: "off" }); await supervisor.models.selectWorker({ provider: "rally-network", model: "worker", thinkingLevel: "off" });
-		await supervisor.start(); let mainCalls = 0; let workerCalls = 0;
+		await supervisor.start();
+		return { harness, paths, supervisor };
+	}
+	it("wires production main/worker tool boundaries, actual results and recovered access methods", async () => {
+		const { url, harness: original } = await setup();
+		const { harness, paths, supervisor } = await production(original);
+		let mainCalls = 0; let workerCalls = 0;
 		const route: FauxResponseStep = (ctx, _options, _state, model) => {
 			const tools = getCurrentTools(ctx.messages).map(tool => tool.name); expect(tools).toContain("fetch_page");
 			if (model.id === "main") {
@@ -188,5 +194,68 @@ describe("Rally page and HTTP tools (offline local servers)", () => {
 		expect(supervisor.store.timeline(task.id)).toEqual(expect.arrayContaining([expect.objectContaining({ name: "http_request", status: "ok" })]));
 		await supervisor.dispose(); const restored = new Supervisor(paths, { emitChat: () => {}, emitTask: () => {} }); supervisors.push(restored);
 		expect(restored.store.access(task.id)).toEqual(supervisor.store.access(task.id));
+	});
+	it("continues a production Worker after failed reads and browser observations", async () => {
+		const { url, harness: original, requests } = await setup();
+		const { harness, paths, supervisor } = await production(original);
+		vi.spyOn(supervisor.toolProviders, "search").mockReturnValue({ id: "brave", apiKey: "offline-key" });
+		const transport = vi.fn(async (url: URL) => {
+			expect(url.hostname).toBe("api.search.brave.com");
+			return new Response("{}", { status: 503 });
+		});
+		vi.stubGlobal("fetch", transport);
+		const steps = [
+			["web_search", { query: "offline query" }, "503"],
+			["fetch_page", { url: `${url}/missing` }, "404"],
+			["fetch_page", { url: `${url}/binary` }, "NETWORK_CONTENT_TYPE"],
+			["browser_snapshot", { windowId: "offline-closed-window" }, "浏览器"],
+			["browser_screenshot", { windowId: "offline-closed-window" }, "浏览器"],
+			["world_time", { timezone: "invalid/zone" }, "WORLD_TIMEZONE_INVALID"],
+		] as const;
+		let step = 0;
+		const respond: FauxResponseStep = (context, _options, _state, model) => {
+			if (model.id === "main") return fauxAssistantMessage("received");
+			const last = context.messages.findLast(message => message.role === "toolResult");
+			if (step > 0 && step <= steps.length) {
+				expect(last).toMatchObject({ isError: true });
+				expect(getMessageText(last)).toContain(steps[step - 1][2]);
+			}
+			const next = steps[step++];
+			if (next) return fauxAssistantMessage(fauxToolCall(next[0], next[1]), { stopReason: "toolUse" });
+			if (step === steps.length + 1) return fauxAssistantMessage(fauxToolCall("fetch_page", { url: `${url}/page` }), { stopReason: "toolUse" });
+			if (step === steps.length + 2) {
+				expect(getMessageText(last)).toContain("离线文章");
+				return fauxAssistantMessage(fauxToolCall("task_report", { state: "ready", summary: "used fallback" }), { stopReason: "toolUse" });
+			}
+			return fauxAssistantMessage("done");
+		};
+		harness.setResponses(Array(15).fill(respond));
+		const task = supervisor.store.create({ title: "fallback from observation", quotes: [], cwd: paths.workspaceDir, mode: "readonly", scope: [], dependsOn: [], autoApprove: false }).task;
+		supervisor.approve(task.id);
+		await vi.waitFor(() => expect(task.ended?.outcome).toBe("done"), { timeout: 10000 });
+		expect(task.runs).toHaveLength(1);
+		expect(supervisor.store.operations.list(task.id).map(({ tool, state, signature }) => [tool, state, signature]))
+			.toEqual([...steps.map(([name]) => [name, "failed", undefined]), ["fetch_page", "succeeded", undefined]]);
+		expect(transport).toHaveBeenCalledTimes(1);
+		expect(requests.map(({ path }) => path)).toEqual(["/missing", "/binary", "/page"]);
+	});
+	it.each(["GET", "POST"] as const)("keeps generic HTTP %s ambiguous and does not replay it", async method => {
+		const { url, harness: original, requests } = await setup();
+		const { harness, paths, supervisor } = await production(original);
+		const endpoint = method === "GET" ? "/missing" : "/reply-lost";
+		let workerCalls = 0;
+		const respond: FauxResponseStep = (_context, _options, _state, model) => {
+			if (model.id === "main") return fauxAssistantMessage("received");
+			workerCalls++;
+			return fauxAssistantMessage(fauxToolCall("http_request", { method, url: `${url}${endpoint}` }), { stopReason: "toolUse" });
+		};
+		harness.setResponses(Array(5).fill(respond));
+		const task = supervisor.store.create({ title: "ambiguous operation", quotes: [], cwd: paths.workspaceDir, mode: "readonly", scope: [], dependsOn: [], autoApprove: false }).task;
+		supervisor.approve(task.id);
+		await vi.waitFor(() => expect(task.runs[0]?.endReason).toBe("interrupted"), { timeout: 10000 });
+		expect(task.ended).toBeUndefined();
+		expect(supervisor.store.operations.unresolved(task)).toEqual([expect.objectContaining({ tool: "http_request", state: "unknown", signature: expect.any(String) })]);
+		expect(workerCalls).toBe(1);
+		expect(requests.map(({ path, method }) => [path, method])).toEqual([[endpoint, method]]);
 	});
 });

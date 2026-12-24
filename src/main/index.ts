@@ -1,3 +1,4 @@
+import { taskView } from "../shared/task.ts";
 // Electron main entry: single-instance lock, Rally paths, main window. `RALLY_SMOKE=1` runs the M0 smoke check and exits.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -93,7 +94,7 @@ async function startApplication(): Promise<void> {
 		if (!shutdown.started) {
 			owner = createMainWindow();
 			stopDesktop = desktopHost(owner, () => shutdown.started, connection.mode);
-			notifications.start(supervisor.store.list().map(task => supervisor!.store.view(task)));
+			notifications.start(supervisor.store.list().map(task => taskView(task)));
 		}
 	} catch (error) {
 		startupError = error;

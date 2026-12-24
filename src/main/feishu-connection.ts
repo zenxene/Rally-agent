@@ -5,6 +5,7 @@ import { createLarkChannel, LoggerLevel, type LarkChannel, type NormalizedMessag
 import type { FeishuConnectionState, FeishuCredentials, FeishuSource } from "../shared/connections.ts";
 
 import type { CredentialVault } from "./credential-vault.ts";
+import { ImReplyNotSent } from "./im-reply.ts";
 
 type Saved = { appId: string; secret: string; tools: boolean; owner?: string };
 type Channel = Pick<LarkChannel, "connect" | "disconnect" | "send" | "getConnectionStatus" | "updatePolicy" | "botIdentity" | "rawWsClient"> & { on(name: "message", handler: (message: NormalizedMessage) => void | Promise<void>): () => void };
@@ -123,7 +124,7 @@ export class FeishuConnection {
 	}
 
 	async reply(source: FeishuSource, text: string): Promise<void> {
-		if (!this.canReply(source) || !this.channel) throw Error("原飞书账号尚未连接，回复保留在收件箱");
+		if (!this.canReply(source) || !this.channel) throw new ImReplyNotSent("原飞书账号尚未连接，回复保留在收件箱");
 		try {
 			await this.channel.send(source.chatId, { text }, { replyTo: source.messageId });
 			this.error = undefined;

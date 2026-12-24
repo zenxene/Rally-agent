@@ -1,6 +1,7 @@
 # coach-memory
 
 - 源码路径：`src/main/prompts.ts`（`COACH_MEMORY_PROMPT`）、`src/main/supervisor/coach.ts`
+- 与[自动静默接手](router-handoff.md)共用静默时段和模型设置，但独立启停。静默窗口内先完成本轮记忆整理；接手不继承记忆整理的白天补做规则。
 - 提示词原文：
 
 ```text

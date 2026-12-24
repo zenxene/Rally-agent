@@ -26,7 +26,7 @@ export function createJobTools(jobs: JobManager, task: Task, run: TaskRun): Tool
 		description: "Run a command in the task cwd. Commands exceeding the foreground window become background jobs; completion automatically wakes or steers you. timeout is seconds (default unlimited). Do not sleep or poll; continue other work or end this turn while a job runs. Full output is logged; tool output is bounded." + CREDENTIAL_ENV_DESCRIPTION,
 		async execute(_id: string, params: Static<typeof shellSchema>, signal?: AbortSignal) {
 			const invocation = { ...shellCommand(shell, params.command, task), credentialEnv: params.credentialEnv };
-			const result = await jobs.execute(task, run, shell, params.command, invocation, params.timeout, signal);
+			const result = await jobs.execute(task, run, shell, params.command, invocation, params.timeout, signal, _id);
 			return { content: [{ type: "text", text: JSON.stringify(result) }], details: result, ...("exitCode" in result && result.exitCode !== 0 ? { isError: true } : {}) };
 		},
 	}));

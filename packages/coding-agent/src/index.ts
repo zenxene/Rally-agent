@@ -30,6 +30,7 @@ export {
 } from "./core/agent-session.ts";
 export { readStoredCredential } from "./core/auth-storage.ts";
 export type { CacheWarmingDecision, CacheWarmingStatus } from "./core/cache-warmer.ts";
+export { estimateProviderInput, estimateRequestInput, estimateRequestText, providerOutputLimit } from "./core/request-budget.ts";
 // Compaction
 export {
 	type BranchPreparation,
@@ -54,6 +55,14 @@ export {
 	serializeConversation,
 	shouldCompact,
 } from "./core/compaction/index.ts";
+export {
+	CONTINUITY_DRAFT_FORMAT,
+	CONTINUITY_SECTIONS,
+	type ContinuityCompactionHost,
+	type ContinuityDraft,
+	type ContinuitySnapshot,
+	type ContinuitySource,
+} from "./core/compaction/continuity.ts";
 export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
 // Extension system
 export type {
@@ -423,7 +432,12 @@ export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/c
 export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } from "./extensions/mcp/config.ts";
 export { loadMcpConfig } from "./extensions/mcp/config.ts";
 export { validateMcpServerConfig } from "./core/mcp-servers.ts";
-export { createMcpExtension, type McpConfigValueResolver, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
+export {
+	createMcpExtension,
+	type McpConfigValueResolver,
+	type McpExtensionOptions,
+	type McpTransportFactory,
+} from "./extensions/mcp/index.ts";
 export { createToolSearchExtension } from "./extensions/tool-search/index.ts";
 // Main entry point
 export { type MainOptions, main } from "./main.ts";

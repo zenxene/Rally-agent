@@ -1,10 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { stream as streamMistral } from "../src/api/mistral-conversations.ts";
-import { getModel, normalizeContext } from "../src/compat.ts";
-import type { FetchFunction } from "../src/types.ts";
+import { normalizeContext } from "../src/compat.ts";
+import type { FetchFunction, Model } from "../src/types.ts";
 import { isRetryableAssistantError } from "../src/utils/retry.ts";
 
-const model = getModel("mistral", "devstral-medium-latest");
+const model: Model<"mistral-conversations"> = {
+	id: "stop-reason-fixture",
+	name: "Stop reason fixture",
+	api: "mistral-conversations",
+	provider: "mistral",
+	baseUrl: "https://example.invalid",
+	reasoning: false,
+	input: ["text"],
+	contextWindow: 32768,
+	maxTokens: 1024,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+};
 const context = normalizeContext({
 	messages: [{ role: "user", content: "hello", timestamp: Date.now() }],
 });

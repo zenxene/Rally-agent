@@ -77,4 +77,8 @@ export function createSshTools(connections: SshConnections, sessions: SshSession
 	];
 }
 
-function result(value: unknown) { return { content: [{ type: "text" as const, text: JSON.stringify(value) }], details: {} }; }
+function result(value: unknown) {
+	// Correlate a background command without duplicating its output or remote parameters.
+	const sessionId = value && typeof value === "object" && "sessionId" in value ? value.sessionId : undefined;
+	return { content: [{ type: "text" as const, text: JSON.stringify(value) }], details: typeof sessionId === "string" ? { sessionId } : {} };
+}

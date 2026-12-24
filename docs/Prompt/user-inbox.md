@@ -16,9 +16,9 @@ ${line.text}
 ## 用户明确重试时追加
 
 ```text
-<rally-retry>Host notice: the user explicitly retried this interrupted message. Some work may already be complete. Check conversation history and task_read before taking action; continue existing tasks and do not repeat completed actions.</rally-retry>
+<rally-retry>Host notice: the user retried this message after a local preflight failure. The original turn did not enter the model.</rally-retry>
 ```
 
-追加于上述原文之后，仅在 `delivery.retried=true` 时使用。仍沿用原消息 ID 和原话授权，不伪造一条新的用户要求；要求核对已有进展，不能保证未知结果的外部动作恰好执行一次。单纯重发失败的 IM 回复不调用模型，也不生成此提示。
+追加于上述原文之后，仅在 `delivery.retried=true` 时使用。仅当已有记录证明原消息未进入处理时才允许重试，沿用原消息 ID 和原文。已开始但未完成的消息不重跑。已确认未发的 IM 回复只重发已有文字，不调用模型，也不生成此提示。
 
 静态队列规则同时记录于[主系统提示词](system-prompt.md)；`chat_search` 对未处理及已撤回消息的边界见[对话与记忆](tools-Description/conversation.md)。

@@ -149,7 +149,11 @@ export class WebsiteAccounts {
 	}
 
 	/** Host output filtering only; includes disabled accounts whose login state may remain. */
-	privateValuesForHost(): string[] { return this.saved.accounts.flatMap(account => [account.username, account.password]); }
+	privateValuesForHost(): string[] {
+		// Secret-only entries have no username. An empty redaction pattern matches
+		// every DOM element, including body, and masks the entire browser frame.
+		return this.saved.accounts.flatMap(account => [account.username, account.password]).filter(value => value.length > 0);
+	}
 
 	private persist(next: Saved): void {
 		if (!this.vault) throw Error("密码本加密不可用");
